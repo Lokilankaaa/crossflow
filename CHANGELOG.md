@@ -12,6 +12,17 @@ _暂无未发布变更。_
 
 ---
 
+## [0.4.5] - 2026-11-29
+
+### Added
+- **跨设备文件「按需粘贴传输」与不抢焦点悬浮进度条 HUD（Windows + macOS）**：
+  - 复制文件（`Ctrl+C` / `Cmd+C`）时不再提前偷传或污染 `Downloads/Crossflow`，仅广播约 150 字节轻量元数据通告 `FileOffer`；仅在目标机明确触发粘贴（Windows `Ctrl+V` / macOS `Cmd+V`，无论远端键鼠还是本机键盘）时才发起 `FileRequest` 按需拉取。
+  - 按需粘贴文件流式写入独立自动清理临时缓存（`paste-cache`，最多保留最近 5 批 / 30 分钟），校验通过后写入系统剪贴板并自动向当前前台窗口触发原位粘贴——在桌面、资源管理器任意目录、Finder、微信/QQ、Antigravity 等界面按粘贴，文件直接落到该位置。
+  - Windows 文件剪贴板升级为与系统资源管理器 `Ctrl+C` 完全一致的原生 Shell `IDataObject` 管道（`SHParseDisplayName` → `SHCreateDataObject` → `OleSetClipboard` → `OleFlushClipboard`），完整生成 `DataObject`、`Shell IDList Array`、`CF_HDROP`、`FileNameW` 等全部格式，彻底兼容 Windows 11 桌面（`Progman`）、资源管理器（`CabinetWClass`）与第三方应用；自动粘贴采用与物理键盘一致的硬件扫描码 `KEYEVENTF_SCANCODE` 分步节拍注入并等待初始 `Ctrl` 释放。
+  - 双端新增不抢焦点右下角悬浮传输进度条 HUD（Windows 原生 Win32 `WS_EX_NOACTIVATE | WS_EX_TOPMOST` 圆角卡片 `TransferHudWindow`；macOS 原生 `NSPanel(.nonactivatingPanel)` + SwiftUI 磨砂卡片 `TransferHudController`），主界面关闭到托盘/菜单栏也能实时看到传输进度条、百分比、实时速率（`MB/s`）与取消按钮，完成后自动淡出。
+
+---
+
 ## [0.4.4] - 2026-11-28
 
 ### Added

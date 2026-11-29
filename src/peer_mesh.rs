@@ -1043,6 +1043,7 @@ struct ActiveMeshPeer {
 /// Left/Right Win (`0xE3`/`0xE7`) with no Ctrl/Alt/Shift modifiers. Windows ignores
 /// injected `SendInput(Win+L)` for security reasons, so the Windows receiver invokes
 /// `LockWorkStation()` directly when this chord arrives from a remote peer.
+#[cfg(any(windows, test))]
 fn is_remote_win_lock_chord(
     held_keys: &std::collections::BTreeSet<u16>,
     code: u16,
@@ -1059,6 +1060,30 @@ fn is_remote_win_lock_chord(
         || held_keys.contains(&0xE2)
         || held_keys.contains(&0xE6);
     has_meta && !has_other_mod
+}
+
+/// Returns true when a remote sender presses this OS's native Paste chord
+/// (`Ctrl+V` on Windows, `Cmd+V` on macOS) with no extra modifiers.
+fn is_local_paste_chord(
+    held_keys: &std::collections::BTreeSet<u16>,
+    code: u16,
+    down: bool,
+) -> bool {
+    if !down || code != 0x19 {
+        return false;
+    }
+    let has_ctrl = held_keys.contains(&0xE0) || held_keys.contains(&0xE4);
+    let has_shift = held_keys.contains(&0xE1) || held_keys.contains(&0xE5);
+    let has_alt = held_keys.contains(&0xE2) || held_keys.contains(&0xE6);
+    let has_meta = held_keys.contains(&0xE3) || held_keys.contains(&0xE7);
+    #[cfg(target_os = "macos")]
+    {
+        has_meta && !has_ctrl && !has_alt && !has_shift
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        has_ctrl && !has_meta && !has_alt && !has_shift
+    }
 }
 
 fn queue_legacy_mac_lock_chord(conn: &mut MeshPeerConn, now_ns: u64) {
@@ -1532,6 +1557,7 @@ pub fn run(
             let mut inbound_owner: Option<String> = None;
             let mut inbound_held_keys: std::collections::BTreeSet<u16> =
                 std::collections::BTreeSet::new();
+            let mut suppressed_inbound_paste_v = false;
             let mut remote_focus_state: (Option<String>, Option<String>) = (None, None);
             let mut remote_focus_active = false;
             let mut last_broadcast_focus: (Option<String>, Option<String>) = (None, None);
@@ -2362,6 +2388,7 @@ pub fn run(
                 let mut inbound_layout_updates: Vec<(String, u64, Vec<crate::session_metadata::SharedScreen>)> = Vec::new();
                 let mut inbound_display_updates: Vec<(String, Vec<Display>)> = Vec::new();
                 let mut revoke_outbound_from: Vec<String> = Vec::new();
+                let mut pending_file_requests: Vec<(String, u64)> = Vec::new();
                 let mut inbound_arm_failed = false;
 
                 for pid in peer_ids {
@@ -2400,6 +2427,7 @@ pub fn run(
                                                         revoke_outbound_from.push(old_owner);
                                                     }
                                                     inbound_held_keys.clear();
+                                                    suppressed_inbound_paste_v = false;
                                                     if let Err(err) = io.sink.reset() {
                                                         log.write(
                                                             "mesh_inbound_arm_err",
@@ -2434,6 +2462,7 @@ pub fn run(
                                                     {
                                                         let _ = io.sink.release_owned();
                                                         inbound_held_keys.clear();
+                                                        suppressed_inbound_paste_v = false;
                                                         inbound_owner = None;
                                                     }
                                                 }
@@ -2453,6 +2482,29 @@ pub fn run(
                                                             );
                                                         }
                                                         if frame.kind == Kind::Key {
+                                                            if suppressed_inbound_paste_v
+                                                                && frame.code == 0x19
+                                                                && !frame.down
+                                                            {
+                                                                suppressed_inbound_paste_v = false;
+                                                                inbound_held_keys
+                                                                    .remove(&frame.code);
+                                                                continue;
+                                                            }
+                                                            if is_local_paste_chord(
+                                                                &inbound_held_keys,
+                                                                frame.code,
+                                                                frame.down,
+                                                            ) && aux_hub.has_pending_remote_offer()
+                                                            {
+                                                                suppressed_inbound_paste_v = true;
+                                                                if let Some(req) = aux_hub
+                                                                    .claim_pending_remote_offer()
+                                                                {
+                                                                    pending_file_requests.push(req);
+                                                                }
+                                                                continue;
+                                                            }
                                                             #[cfg(windows)]
                                                             if is_remote_win_lock_chord(
                                                                 &inbound_held_keys,
@@ -2461,6 +2513,7 @@ pub fn run(
                                                             ) {
                                                                 let _ = io.sink.release_owned();
                                                                 inbound_held_keys.clear();
+                                                                suppressed_inbound_paste_v = false;
                                                                 log.write(
                                                                     "mesh_remote_lock_workstation",
                                                                     serde_json::json!({
@@ -2599,6 +2652,12 @@ pub fn run(
                         let _ = p.conn.flush();
                     }
                 }
+                // Dispatch any on-demand remote file paste requests triggered via remote Ctrl+V / Cmd+V
+                for (offer_peer_id, offer_id) in pending_file_requests {
+                    if let Some(p) = active_peers.get(&offer_peer_id) {
+                        p.aux.request_file_offer(offer_id);
+                    }
+                }
 
                 // Apply any received remote DisplaysUpdate (orientation / resolution / hotplug)
                 for (from_id, displays) in inbound_display_updates {
@@ -2664,6 +2723,7 @@ pub fn run(
                         }),
                     );
                     active_peers.remove(&dead);
+                    aux_hub.clear_remote_file_offer_from(&dead);
                     if active_outbound_target.as_deref() == Some(dead.as_str()) {
                         active_outbound_target = None;
                         if let Some(ref mut io) = native_io
@@ -3193,12 +3253,35 @@ pub fn run(
                 }
 
                 // 8. Central mesh clipboard broadcast (non-blocking drain from background poller)
+                //    Text & PNG sync immediately; copied Files advertise a lightweight FileOffer
+                //    so zero bytes transfer until the target explicitly presses Ctrl+V / Cmd+V!
                 if !active_peers.is_empty() {
                     while let Some((item, hash)) = aux_hub.take_local_clipboard() {
                         did_work = true;
-                        for peer in active_peers.values() {
-                            peer.aux.push_clipboard(item.clone(), hash.clone());
+                        match item {
+                            crate::clipboard::ClipboardItem::Files(paths) => {
+                                if let Some(meta) = aux_hub.register_local_file_offer(paths, hash) {
+                                    for peer in active_peers.values() {
+                                        peer.aux.offer_files(meta.clone());
+                                    }
+                                }
+                            }
+                            other => {
+                                aux_hub.clear_remote_file_offer();
+                                for peer in active_peers.values() {
+                                    peer.aux.push_clipboard(other.clone(), hash.clone());
+                                }
+                            }
                         }
+                    }
+                    // Dispatch on-demand paste triggered via local keyboard Ctrl+V / Cmd+V
+                    if crate::aux_channel::take_local_paste_trigger()
+                        && let Some((offer_peer_id, offer_id)) =
+                            aux_hub.claim_pending_remote_offer()
+                        && let Some(offer_peer) = active_peers.get(&offer_peer_id)
+                    {
+                        did_work = true;
+                        offer_peer.aux.request_file_offer(offer_id);
                     }
                 }
 
@@ -3310,18 +3393,29 @@ pub fn run(
                     .as_ref()
                     .map(|io| io.sink.is_service_backed())
                     .unwrap_or(service_mode_flags.1 && service_mode_flags.2);
+                let transfer_sig = transfer.as_ref().map(|t| {
+                    (
+                        t.direction.as_str(),
+                        t.state.as_str(),
+                        t.purpose.as_str(),
+                        t.name.as_str(),
+                        t.bytes_done,
+                        t.bytes_total,
+                        t.files_done,
+                    )
+                });
                 let sig = format!(
-                    "{state_str}|{sharing_now}|{:?}|{:?}|{screen_locked}|{service_mode_installed}|{service_mode_active}|{}|{}|{}|{:?}",
+                    "{state_str}|{sharing_now}|{:?}|{:?}|{screen_locked}|{service_mode_installed}|{service_mode_active}|{}|{}|{}|{:?}|{:?}",
                     focus_dev,
                     focus_scr,
                     peers_list.len(),
                     config.manual_peers.len(),
                     layout_book.revision(),
-                    last_auth_error
+                    last_auth_error,
+                    transfer_sig
                 );
                 if sig != last_status_sig
                     || last_status_emit.elapsed() >= Duration::from_millis(1000)
-                    || transfer.as_ref().is_some_and(|t| t.state == "active")
                 {
                     last_status_sig = sig;
                     last_status_emit = Instant::now();
@@ -3729,5 +3823,27 @@ mod tests {
         held.clear();
         held.insert(0xE7); // Right Win / Cmd
         assert!(is_remote_win_lock_chord(&held, 0x0F, true));
+    }
+
+    #[test]
+    fn local_paste_chord_matches_os_native_modifier_plus_v() {
+        let mut held = std::collections::BTreeSet::new();
+        assert!(!is_local_paste_chord(&held, 0x19, true));
+        #[cfg(target_os = "macos")]
+        {
+            held.insert(0xE3); // Cmd
+            assert!(is_local_paste_chord(&held, 0x19, true));
+            assert!(!is_local_paste_chord(&held, 0x19, false));
+            held.insert(0xE1); // Cmd+Shift+V must NOT trigger file paste
+            assert!(!is_local_paste_chord(&held, 0x19, true));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            held.insert(0xE0); // Ctrl
+            assert!(is_local_paste_chord(&held, 0x19, true));
+            assert!(!is_local_paste_chord(&held, 0x19, false));
+            held.insert(0xE1); // Ctrl+Shift+V must NOT trigger file paste
+            assert!(!is_local_paste_chord(&held, 0x19, true));
+        }
     }
 }

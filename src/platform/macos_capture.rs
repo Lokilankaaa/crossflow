@@ -1115,6 +1115,25 @@ mod native {
                     state.shared.stop(StopReason::EmergencyShortcut);
                     return false;
                 }
+                // On-demand cross-device file paste: when focus is local and a remote peer
+                // offered copied files, intercept pure Cmd+V to pull the files first and
+                // auto-paste into the exact foreground window once ready.
+                if !remote
+                    && down
+                    && !is_repeat
+                    && usage == 0x19
+                    && crate::aux_channel::has_pending_remote_file_offer()
+                {
+                    let cmd = flags & 0x0010_0000 != 0;
+                    let ctrl = flags & 0x0004_0000 != 0;
+                    let alt = flags & 0x0008_0000 != 0;
+                    let shift = flags & 0x0002_0000 != 0;
+                    if cmd && !ctrl && !alt && !shift {
+                        state.hotkey_suppressed[index] = true;
+                        crate::aux_channel::signal_local_paste_trigger();
+                        return true;
+                    }
+                }
                 if is_repeat {
                     if remote
                         && state.remote_keys[index]

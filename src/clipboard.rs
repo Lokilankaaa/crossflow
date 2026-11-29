@@ -113,6 +113,36 @@ pub fn write(item: &ClipboardItem) -> bool {
     }
 }
 
+/// Synthesizes a native OS paste chord (`Ctrl+V` on Windows, `Cmd+V` on macOS)
+/// into the current foreground window after an on-demand remote file transfer
+/// finishes writing staged paths to the OS clipboard. Tagged with Crossflow's
+/// `INPUT_ORIGIN_TAG` so local capture hooks never re-intercept it.
+pub fn trigger_paste() -> bool {
+    #[cfg(windows)]
+    {
+        windows_clip::trigger_paste()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_clip::trigger_paste()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        false
+    }
+}
+
+pub fn foreground_window_debug() -> String {
+    #[cfg(windows)]
+    {
+        windows_clip::foreground_window_debug()
+    }
+    #[cfg(not(windows))]
+    {
+        String::new()
+    }
+}
+
 /// Minimal pure-Rust RGBA -> valid PNG encoder using zlib stored blocks (no extra deps).
 /// Used to convert Windows `CF_DIB` screenshots into portable PNG bytes for macOS.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -281,7 +311,39 @@ mod windows_clip {
     #[link(name = "shell32")]
     unsafe extern "system" {
         fn DragQueryFileW(hdrop: *mut c_void, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
+        fn SHParseDisplayName(
+            psz_name: *const u16,
+            pbc: *mut c_void,
+            ppidl: *mut *mut c_void,
+            sfgao_in: u32,
+            psfgao_out: *mut u32,
+        ) -> i32;
+        fn ILFindLastID(pidl: *const c_void) -> *const c_void;
+        fn ILFree(pidl: *mut c_void);
+        fn SHCreateDataObject(
+            pidl_folder: *const c_void,
+            cidl: u32,
+            apidl: *const *const c_void,
+            pdt_inner: *mut c_void,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
     }
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const IID_IDATAOBJECT: Guid = Guid {
+        data1: 0x0000_010E,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
 
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -326,6 +388,10 @@ mod windows_clip {
             delete_on_release: i32,
             ppstm: *mut *mut c_void,
         ) -> i32;
+        fn OleInitialize(pv_reserved: *mut c_void) -> i32;
+        fn OleUninitialize();
+        fn OleSetClipboard(p_data_obj: *mut c_void) -> i32;
+        fn OleFlushClipboard() -> i32;
     }
 
     #[repr(C)]
@@ -696,7 +762,120 @@ mod windows_clip {
         true
     }
 
+    /// Places files on the Windows clipboard using the exact native Shell `IDataObject`
+    /// pipeline (`SHCreateDataObject` + `OleSetClipboard` + `OleFlushClipboard`) that
+    /// Windows Explorer itself uses on Ctrl+C. Populates `DataObject`, `Shell IDList Array`,
+    /// `CF_HDROP`, `FileNameW`, and `FileGroupDescriptorW` so Windows 11 Desktop (`Progman`),
+    /// File Explorer (`CabinetWClass`), WeChat, QQ, Chrome, and Electron apps ALL accept Ctrl+V!
+    fn write_shell_files_via_ole(paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let Some(parent) = paths[0].parent() else {
+            return false;
+        };
+        if !paths.iter().all(|p| p.parent() == Some(parent)) {
+            return false;
+        }
+        let parent_wide: Vec<u16> = parent
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let file_wides: Vec<Vec<u16>> = paths
+            .iter()
+            .map(|p| {
+                p.to_string_lossy()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect()
+            })
+            .collect();
+
+        // Run on a clean STA thread so OleInitialize always succeeds with S_OK.
+        thread::spawn(move || unsafe {
+            let hr_init = OleInitialize(null_mut());
+            if hr_init < 0 {
+                return false;
+            }
+            let ok = (|| -> bool {
+                let mut dir_pidl: *mut c_void = null_mut();
+                let mut attrs: u32 = 0;
+                if SHParseDisplayName(
+                    parent_wide.as_ptr(),
+                    null_mut(),
+                    &mut dir_pidl,
+                    0,
+                    &mut attrs,
+                ) < 0
+                    || dir_pidl.is_null()
+                {
+                    return false;
+                }
+                let mut owned_pidls: Vec<*mut c_void> = Vec::with_capacity(file_wides.len());
+                let mut child_pidls: Vec<*const c_void> = Vec::with_capacity(file_wides.len());
+                for fw in &file_wides {
+                    let mut fp: *mut c_void = null_mut();
+                    let mut fa: u32 = 0;
+                    if SHParseDisplayName(fw.as_ptr(), null_mut(), &mut fp, 0, &mut fa) >= 0
+                        && !fp.is_null()
+                    {
+                        let child = ILFindLastID(fp);
+                        if !child.is_null() {
+                            owned_pidls.push(fp);
+                            child_pidls.push(child);
+                            continue;
+                        }
+                        ILFree(fp);
+                    }
+                }
+                let mut result = false;
+                if !child_pidls.is_empty() {
+                    let mut data_obj: *mut c_void = null_mut();
+                    if SHCreateDataObject(
+                        dir_pidl,
+                        child_pidls.len() as u32,
+                        child_pidls.as_ptr(),
+                        null_mut(),
+                        &IID_IDATAOBJECT,
+                        &mut data_obj,
+                    ) >= 0
+                        && !data_obj.is_null()
+                    {
+                        for _ in 0..10 {
+                            if OleSetClipboard(data_obj) >= 0 {
+                                let _ = OleFlushClipboard();
+                                result = true;
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        // Release IDataObject (vtable slot 2 = IUnknown::Release)
+                        let vtbl = *(data_obj as *const *const usize);
+                        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                            std::mem::transmute(*vtbl.add(2));
+                        release(data_obj);
+                    }
+                }
+                for fp in owned_pidls {
+                    ILFree(fp);
+                }
+                ILFree(dir_pidl);
+                result
+            })();
+            OleUninitialize();
+            ok
+        })
+        .join()
+        .unwrap_or(false)
+    }
+
     pub fn write(item: &ClipboardItem) -> bool {
+        if let ClipboardItem::Files(paths) = item
+            && write_shell_files_via_ole(paths)
+        {
+            return true;
+        }
         let Some(_guard) = ClipboardGuard::open() else {
             return false;
         };
@@ -756,6 +935,93 @@ mod windows_clip {
                 true
             }
         }
+    }
+
+    pub fn trigger_paste() -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+            KEYEVENTF_SCANCODE, SendInput, VK_CONTROL, VK_LCONTROL, VK_RCONTROL,
+        };
+        const SCAN_LCTRL: u16 = 0x1D;
+        const SCAN_V: u16 = 0x2F;
+        const ORIGIN_TAG: usize = 0x4352_4657;
+
+        // Use pure hardware scancodes (wVk = 0 | KEYEVENTF_SCANCODE) identical to a
+        // physical keyboard and WindowsMouseSink: Windows's kernel translates scan 0x1D
+        // into BOTH VK_LCONTROL and generic VK_CONTROL (0x11), whereas raw wVk=VK_LCONTROL
+        // without KEYEVENTF_SCANCODE is ignored by Progman/Desktop TranslateAccelerator!
+        let make_scan = |scan: u16, up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: scan,
+                    dwFlags: KEYEVENTF_SCANCODE | if up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dwExtraInfo: ORIGIN_TAG,
+                },
+            },
+        };
+        let send_one = |input: INPUT| -> bool {
+            unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 1 }
+        };
+        let ctrl_down_now = || unsafe {
+            GetAsyncKeyState(i32::from(VK_CONTROL)) < 0
+                || GetAsyncKeyState(i32::from(VK_LCONTROL)) < 0
+                || GetAsyncKeyState(i32::from(VK_RCONTROL)) < 0
+        };
+
+        // Wait briefly for the user to finish releasing Ctrl from the initial Ctrl+V
+        // press (fast LAN transfers finish in <80ms while the finger is still lifting).
+        let wait_start = std::time::Instant::now();
+        while ctrl_down_now() && wait_start.elapsed() < Duration::from_millis(260) {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let ctrl_still_held = ctrl_down_now();
+        let mut ok = true;
+        if !ctrl_still_held {
+            ok &= send_one(make_scan(SCAN_LCTRL, false));
+            thread::sleep(Duration::from_millis(25));
+        }
+        ok &= send_one(make_scan(SCAN_V, false));
+        thread::sleep(Duration::from_millis(25));
+        ok &= send_one(make_scan(SCAN_V, true));
+        if !ctrl_still_held {
+            thread::sleep(Duration::from_millis(15));
+            ok &= send_one(make_scan(SCAN_LCTRL, true));
+        }
+        ok
+    }
+
+    pub fn foreground_window_debug() -> String {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+        let hwnd = unsafe { GetForegroundWindow() };
+        let cls = if hwnd.is_null() {
+            "none".to_string()
+        } else {
+            let mut buf = [0u16; 128];
+            let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+            if n <= 0 {
+                format!("hwnd={hwnd:?}")
+            } else {
+                String::from_utf16_lossy(&buf[..n as usize])
+            }
+        };
+        let mods = unsafe {
+            let c = u8::from(GetAsyncKeyState(i32::from(VK_CONTROL)) < 0);
+            let s = u8::from(GetAsyncKeyState(i32::from(VK_SHIFT)) < 0);
+            let a = u8::from(GetAsyncKeyState(i32::from(VK_MENU)) < 0);
+            let w = u8::from(
+                GetAsyncKeyState(i32::from(VK_LWIN)) < 0
+                    || GetAsyncKeyState(i32::from(VK_RWIN)) < 0,
+            );
+            format!("c{c}s{s}a{a}w{w}")
+        };
+        format!("{cls}|{mods}")
     }
 }
 
@@ -1069,6 +1335,54 @@ mod macos_clip {
                     msg1_id_bool(pb, sel_registerName(c"writeObjects:".as_ptr()), arr)
                 }
             }
+        }
+    }
+
+    pub fn trigger_paste() -> bool {
+        const K_CG_HID_EVENT_TAP: u32 = 0;
+        const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+        const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
+        const ORIGIN_TAG: i64 = 0x4352_4657;
+        const KVK_ANSI_V: u16 = 9;
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+            fn CGEventCreateKeyboardEvent(
+                source: *mut c_void,
+                virtual_key: u16,
+                key_down: bool,
+            ) -> *mut c_void;
+            fn CGEventSetFlags(event: *mut c_void, flags: u64);
+            fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+            fn CGEventPost(tap: u32, event: *const c_void);
+            fn CFRelease(cf: *const c_void);
+        }
+
+        unsafe {
+            let source = CGEventSourceCreate(1); // kCGEventSourceStateHIDSystemState
+            let down = CGEventCreateKeyboardEvent(source, KVK_ANSI_V, true);
+            let up = CGEventCreateKeyboardEvent(source, KVK_ANSI_V, false);
+            let ok = !down.is_null() && !up.is_null();
+            if ok {
+                CGEventSetFlags(down, K_CG_EVENT_FLAG_MASK_COMMAND);
+                CGEventSetIntegerValueField(down, K_CG_EVENT_SOURCE_USER_DATA, ORIGIN_TAG);
+                CGEventSetFlags(up, K_CG_EVENT_FLAG_MASK_COMMAND);
+                CGEventSetIntegerValueField(up, K_CG_EVENT_SOURCE_USER_DATA, ORIGIN_TAG);
+                CGEventPost(K_CG_HID_EVENT_TAP, down.cast_const());
+                std::thread::sleep(std::time::Duration::from_millis(18));
+                CGEventPost(K_CG_HID_EVENT_TAP, up.cast_const());
+            }
+            if !down.is_null() {
+                CFRelease(down);
+            }
+            if !up.is_null() {
+                CFRelease(up);
+            }
+            if !source.is_null() {
+                CFRelease(source);
+            }
+            ok
         }
     }
 }

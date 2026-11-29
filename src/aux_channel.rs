@@ -20,12 +20,32 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+static PENDING_REMOTE_FILE_OFFER: AtomicBool = AtomicBool::new(false);
+static LOCAL_PASTE_TRIGGERED: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free check used by low-level keyboard capture hooks (`WH_KEYBOARD_LL` / `CGEventTap`)
+/// to know whether a remote peer currently holds an un-pasted copied file offer.
+pub fn has_pending_remote_file_offer() -> bool {
+    PENDING_REMOTE_FILE_OFFER.load(Ordering::Acquire)
+}
+
+/// Signaled by local keyboard hooks when the user presses `Ctrl+V` (Windows) or `Cmd+V`
+/// (macOS) while `has_pending_remote_file_offer()` is true.
+pub fn signal_local_paste_trigger() {
+    LOCAL_PASTE_TRIGGERED.store(true, Ordering::Release);
+}
+
+/// Consumed by the mesh event loop to issue `FileRequest` to the offering peer.
+pub fn take_local_paste_trigger() -> bool {
+    LOCAL_PASTE_TRIGGERED.swap(false, Ordering::AcqRel)
+}
 
 const CHUNK_SIZE: usize = 32 * 1024;
 const MAX_FRAME_CIPHERTEXT: usize = 48 * 1024;
@@ -47,6 +67,29 @@ pub struct TransferStatus {
     pub files_total: usize,
     pub saved_dir: Option<String>,
     pub error: Option<String>,
+    pub purpose: String, // "paste" | "direct"
+    pub bytes_per_sec: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileOfferMeta {
+    pub offer_id: u64,
+    pub display_name: String,
+    pub total_files: usize,
+    pub total_bytes: u64,
+    pub hash: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingRemoteOffer {
+    pub peer_id: String,
+    pub offer_id: u64,
+    pub display_name: String,
+    pub total_files: usize,
+    pub total_bytes: u64,
+    pub hash: String,
+    pub offered_at: Instant,
+    pub requested: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -58,11 +101,23 @@ enum AuxHeader {
         hash: String,
         len: usize,
     },
+    FileOffer {
+        offer_id: u64,
+        display_name: String,
+        total_files: usize,
+        total_bytes: u64,
+        hash: String,
+    },
+    FileRequest {
+        offer_id: u64,
+    },
     FileBatchStart {
         batch_id: u64,
         total_files: usize,
         total_bytes: u64,
         display_name: String,
+        #[serde(default)]
+        purpose: String,
     },
     FileEntryStart {
         batch_id: u64,
@@ -83,6 +138,8 @@ enum AuxHeader {
         caps_lock: bool,
         ime_chinese: Option<bool>,
     },
+    #[serde(other)]
+    Unknown,
 }
 
 struct FileEntrySpec {
@@ -119,6 +176,70 @@ pub fn default_receive_dir() -> Result<PathBuf> {
     let dir = base.join("Downloads").join("Crossflow");
     fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+/// Ephemeral staging directory used for on-demand cross-device clipboard paste so
+/// pasted files land directly where the user pressed Ctrl+V / Cmd+V without cluttering
+/// `Downloads/Crossflow`. Auto-prunes old batches (keeps max 5 newest within 30 min).
+fn paste_staging_dir(batch_id: u64) -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let root = PathBuf::from(std::env::var_os("HOME").context("HOME unavailable")?)
+        .join("Library")
+        .join("Caches")
+        .join("Crossflow")
+        .join("paste-cache");
+    #[cfg(not(target_os = "macos"))]
+    let root = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Crossflow")
+        .join("paste-cache");
+    fs::create_dir_all(&root)?;
+    prune_paste_staging_root(&root);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let dir = root.join(format!("b-{ts}-{batch_id}"));
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn prune_paste_staging_root(root: &Path) {
+    let Ok(rd) = fs::read_dir(root) else {
+        return;
+    };
+    let mut entries: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let modified = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, p))
+        })
+        .collect();
+    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    let now = std::time::SystemTime::now();
+    for (idx, (modified, path)) in entries.into_iter().enumerate() {
+        let too_old = now
+            .duration_since(modified)
+            .is_ok_and(|age| age > Duration::from_secs(30 * 60));
+        if idx >= 4 || too_old {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn calc_bytes_per_sec(bytes_done: u64, started_at: Instant) -> u64 {
+    let elapsed = started_at.elapsed().as_secs_f64();
+    if elapsed < 0.01 || bytes_done == 0 {
+        0
+    } else {
+        (bytes_done as f64 / elapsed) as u64
+    }
 }
 
 fn sanitize_rel_path(rel_path: &str) -> Result<PathBuf> {
@@ -355,10 +476,12 @@ fn send_file_batch(
     ch: &mut SecureChannel,
     batch_id: u64,
     roots: &[PathBuf],
+    purpose: &str,
     cancel: &AtomicBool,
     stop: &AtomicBool,
     status_slot: &Mutex<Option<(TransferStatus, Instant)>>,
 ) -> Result<()> {
+    let purpose_str = if purpose == "paste" { "paste" } else { "direct" };
     let (entries, total_bytes, display_name) = match collect_transfer_entries(roots) {
         Ok(v) => v,
         Err(e) => {
@@ -374,6 +497,8 @@ fn send_file_batch(
                     files_total: 0,
                     saved_dir: None,
                     error: Some(format!("{e:#}")),
+                    purpose: purpose_str.into(),
+                    bytes_per_sec: 0,
                 },
             );
             return Ok(());
@@ -381,6 +506,7 @@ fn send_file_batch(
     };
     cancel.store(false, Ordering::Release);
     let total_files = entries.len();
+    let started_at = Instant::now();
     publish_transfer(
         status_slot,
         TransferStatus {
@@ -393,6 +519,8 @@ fn send_file_batch(
             files_total: total_files,
             saved_dir: None,
             error: None,
+            purpose: purpose_str.into(),
+            bytes_per_sec: 0,
         },
     );
 
@@ -408,6 +536,7 @@ fn send_file_batch(
             total_files,
             total_bytes,
             display_name: display_name.clone(),
+            purpose: purpose_str.into(),
         })?;
         write_encrypted(stream, ch, &start_hdr)?;
         stream.flush()?;
@@ -429,6 +558,8 @@ fn send_file_batch(
                         files_total: total_files,
                         saved_dir: None,
                         error: None,
+                        purpose: purpose_str.into(),
+                        bytes_per_sec: 0,
                     },
                 );
                 return Ok(false);
@@ -461,6 +592,8 @@ fn send_file_batch(
                             files_total: total_files,
                             saved_dir: None,
                             error: None,
+                            purpose: purpose_str.into(),
+                            bytes_per_sec: 0,
                         },
                     );
                     return Ok(false);
@@ -472,7 +605,7 @@ fn send_file_batch(
                 write_encrypted(stream, ch, &buf[..n])?;
                 remaining -= n as u64;
                 bytes_done += n as u64;
-                if last_ui.elapsed() >= Duration::from_millis(90) {
+                if last_ui.elapsed() >= Duration::from_millis(50) {
                     last_ui = Instant::now();
                     publish_transfer(
                         status_slot,
@@ -486,6 +619,8 @@ fn send_file_batch(
                             files_total: total_files,
                             saved_dir: None,
                             error: None,
+                            purpose: purpose_str.into(),
+                            bytes_per_sec: calc_bytes_per_sec(bytes_done, started_at),
                         },
                     );
                 }
@@ -520,6 +655,8 @@ fn send_file_batch(
                     files_total: total_files,
                     saved_dir: None,
                     error: None,
+                    purpose: purpose_str.into(),
+                    bytes_per_sec: calc_bytes_per_sec(total_bytes, started_at),
                 },
             );
             Ok(())
@@ -538,6 +675,8 @@ fn send_file_batch(
                     files_total: total_files,
                     saved_dir: None,
                     error: Some(format!("{e:#}")),
+                    purpose: purpose_str.into(),
+                    bytes_per_sec: 0,
                 },
             );
             Err(e)
@@ -554,6 +693,7 @@ fn recv_file_batch(
     total_files: usize,
     total_bytes: u64,
     display_name: String,
+    purpose: &str,
     cancel: &AtomicBool,
     stop: &AtomicBool,
     status_slot: &Mutex<Option<(TransferStatus, Instant)>>,
@@ -562,8 +702,15 @@ fn recv_file_batch(
         total_files > 0 && total_files <= MAX_BATCH_FILES && total_bytes <= MAX_BATCH_BYTES,
         "incoming file batch exceeds bounds"
     );
+    let purpose_str = if purpose == "paste" { "paste" } else { "direct" };
+    let reported_dir = if purpose_str == "paste" {
+        None
+    } else {
+        Some(dest_root.to_string_lossy().into_owned())
+    };
     fs::create_dir_all(dest_root)?;
     cancel.store(false, Ordering::Release);
+    let started_at = Instant::now();
 
     publish_transfer(
         status_slot,
@@ -575,8 +722,10 @@ fn recv_file_batch(
             bytes_total: total_bytes,
             files_done: 0,
             files_total: total_files,
-            saved_dir: Some(dest_root.to_string_lossy().into_owned()),
+            saved_dir: reported_dir.clone(),
             error: None,
+            purpose: purpose_str.into(),
+            bytes_per_sec: 0,
         },
     );
 
@@ -653,8 +802,10 @@ fn recv_file_batch(
                                     bytes_total: total_bytes,
                                     files_done,
                                     files_total: total_files,
-                                    saved_dir: Some(dest_root.to_string_lossy().into_owned()),
+                                    saved_dir: reported_dir.clone(),
                                     error: None,
+                                    purpose: purpose_str.into(),
+                                    bytes_per_sec: 0,
                                 },
                             );
                             return Ok(None);
@@ -668,7 +819,7 @@ fn recv_file_batch(
                         hasher.input(&chunk);
                         written += chunk.len() as u64;
                         bytes_done += chunk.len() as u64;
-                        if last_ui.elapsed() >= Duration::from_millis(90) {
+                        if last_ui.elapsed() >= Duration::from_millis(50) {
                             last_ui = Instant::now();
                             publish_transfer(
                                 status_slot,
@@ -680,8 +831,10 @@ fn recv_file_batch(
                                     bytes_total: total_bytes,
                                     files_done,
                                     files_total: total_files,
-                                    saved_dir: Some(dest_root.to_string_lossy().into_owned()),
+                                    saved_dir: reported_dir.clone(),
                                     error: None,
+                                    purpose: purpose_str.into(),
+                                    bytes_per_sec: calc_bytes_per_sec(bytes_done, started_at),
                                 },
                             );
                         }
@@ -741,8 +894,10 @@ fn recv_file_batch(
                             bytes_total: total_bytes,
                             files_done,
                             files_total: total_files,
-                            saved_dir: Some(dest_root.to_string_lossy().into_owned()),
+                            saved_dir: reported_dir.clone(),
                             error: None,
+                            purpose: purpose_str.into(),
+                            bytes_per_sec: calc_bytes_per_sec(total_bytes, started_at),
                         },
                     );
                     return Ok(Some(top_paths));
@@ -758,8 +913,10 @@ fn recv_file_batch(
                             bytes_total: total_bytes,
                             files_done,
                             files_total: total_files,
-                            saved_dir: Some(dest_root.to_string_lossy().into_owned()),
+                            saved_dir: reported_dir.clone(),
                             error: None,
+                            purpose: purpose_str.into(),
+                            bytes_per_sec: 0,
                         },
                     );
                     return Ok(None);
@@ -780,8 +937,10 @@ fn recv_file_batch(
                 bytes_total: total_bytes,
                 files_done,
                 files_total: total_files,
-                saved_dir: Some(dest_root.to_string_lossy().into_owned()),
+                saved_dir: reported_dir,
                 error: Some(format!("{e:#}")),
+                purpose: purpose_str.into(),
+                bytes_per_sec: 0,
             },
         );
     }
@@ -791,6 +950,8 @@ fn recv_file_batch(
 enum AuxOutbound {
     Files(Vec<PathBuf>),
     Clipboard { item: ClipboardItem, hash: String },
+    FileOffer(FileOfferMeta),
+    RequestFileOffer(u64),
 }
 
 const REMOTE_CLIP_ECHO_WINDOW: Duration = Duration::from_secs(2);
@@ -814,6 +975,9 @@ pub struct AuxMeshHub {
     pending_inbound: Arc<Mutex<HashMap<String, (TcpStream, SecureChannel, Instant)>>>,
     clip_echo: Arc<Mutex<SharedClipEcho>>,
     pending_local_clips: Arc<Mutex<std::collections::VecDeque<(ClipboardItem, String)>>>,
+    offered_local_files: Arc<Mutex<Option<(u64, Vec<PathBuf>)>>>,
+    next_offer_id: Arc<AtomicU64>,
+    pending_remote_offer: Arc<Mutex<Option<PendingRemoteOffer>>>,
     has_peers: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     acceptor_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
@@ -836,6 +1000,13 @@ impl AuxMeshHub {
         }));
         let pending_local_clips =
             Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(4)));
+        let offered_local_files: Arc<Mutex<Option<(u64, Vec<PathBuf>)>>> =
+            Arc::new(Mutex::new(None));
+        let next_offer_id = Arc::new(AtomicU64::new(1));
+        let pending_remote_offer: Arc<Mutex<Option<PendingRemoteOffer>>> =
+            Arc::new(Mutex::new(None));
+        PENDING_REMOTE_FILE_OFFER.store(false, Ordering::Release);
+        LOCAL_PASTE_TRIGGERED.store(false, Ordering::Release);
         let has_peers = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let acceptor_handle = if let Some(listener) = listener {
@@ -886,6 +1057,7 @@ impl AuxMeshHub {
         let poller_handle = {
             let echo = clip_echo.clone();
             let queue = pending_local_clips.clone();
+            let remote_offer = pending_remote_offer.clone();
             let clip_flag = clipboard_enabled;
             let peers_flag = has_peers.clone();
             let stop_flag = stop.clone();
@@ -899,12 +1071,18 @@ impl AuxMeshHub {
                             if peers_flag.load(Ordering::Acquire)
                                 && clip_flag.load(Ordering::Relaxed)
                                 && let Some(entry) = poll_local_clipboard_inner(&echo)
-                                && let Ok(mut q) = queue.lock()
                             {
-                                while q.len() >= 4 {
-                                    q.pop_front();
+                                // A fresh local copy supersedes any pending un-pasted remote file offer.
+                                if let Ok(mut guard) = remote_offer.lock() {
+                                    *guard = None;
                                 }
-                                q.push_back(entry);
+                                PENDING_REMOTE_FILE_OFFER.store(false, Ordering::Release);
+                                if let Ok(mut q) = queue.lock() {
+                                    while q.len() >= 4 {
+                                        q.pop_front();
+                                    }
+                                    q.push_back(entry);
+                                }
                             }
                         }
                         thread::sleep(Duration::from_millis(25));
@@ -916,6 +1094,9 @@ impl AuxMeshHub {
             pending_inbound,
             clip_echo,
             pending_local_clips,
+            offered_local_files,
+            next_offer_id,
+            pending_remote_offer,
             has_peers,
             stop,
             acceptor_handle: Arc::new(Mutex::new(acceptor_handle)),
@@ -964,6 +1145,93 @@ impl AuxMeshHub {
     /// Non-blocking drain of local clipboard items discovered by the background poller.
     pub fn take_local_clipboard(&self) -> Option<(ClipboardItem, String)> {
         self.pending_local_clips.lock().ok()?.pop_front()
+    }
+
+    /// Registers locally copied file paths as an on-demand offer (no bytes transferred
+    /// until a remote peer explicitly triggers Ctrl+V / Cmd+V and sends `FileRequest`).
+    pub fn register_local_file_offer(
+        &self,
+        paths: Vec<PathBuf>,
+        hash: String,
+    ) -> Option<FileOfferMeta> {
+        let (entries, total_bytes, display_name) = collect_transfer_entries(&paths).ok()?;
+        let offer_id = self.next_offer_id.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.offered_local_files.lock() {
+            *guard = Some((offer_id, paths));
+        }
+        self.clear_remote_file_offer();
+        Some(FileOfferMeta {
+            offer_id,
+            display_name,
+            total_files: entries.len(),
+            total_bytes,
+            hash,
+        })
+    }
+
+    pub fn lookup_local_file_offer(&self, offer_id: u64) -> Option<Vec<PathBuf>> {
+        let guard = self.offered_local_files.lock().ok()?;
+        guard
+            .as_ref()
+            .filter(|(id, _)| *id == offer_id)
+            .map(|(_, paths)| paths.clone())
+    }
+
+    pub fn set_remote_file_offer(&self, offer: PendingRemoteOffer) {
+        if let Ok(mut guard) = self.pending_remote_offer.lock() {
+            *guard = Some(offer);
+        }
+        PENDING_REMOTE_FILE_OFFER.store(true, Ordering::Release);
+    }
+
+    pub fn clear_remote_file_offer(&self) {
+        if let Ok(mut guard) = self.pending_remote_offer.lock() {
+            *guard = None;
+        }
+        PENDING_REMOTE_FILE_OFFER.store(false, Ordering::Release);
+    }
+
+    pub fn clear_remote_file_offer_from(&self, peer_id: &str) {
+        if let Ok(mut guard) = self.pending_remote_offer.lock()
+            && guard.as_ref().is_some_and(|o| o.peer_id == peer_id)
+        {
+            *guard = None;
+            PENDING_REMOTE_FILE_OFFER.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn has_pending_remote_offer(&self) -> bool {
+        let Ok(mut guard) = self.pending_remote_offer.lock() else {
+            return false;
+        };
+        if let Some(offer) = guard.as_ref() {
+            // Expire stale un-pasted offers after 15 minutes
+            if offer.offered_at.elapsed() >= Duration::from_secs(15 * 60) {
+                *guard = None;
+                PENDING_REMOTE_FILE_OFFER.store(false, Ordering::Release);
+                return false;
+            }
+            return !offer.requested;
+        }
+        PENDING_REMOTE_FILE_OFFER.store(false, Ordering::Release);
+        false
+    }
+
+    /// Claims the active pending remote offer once when the user presses Paste,
+    /// preventing duplicate requests while the on-demand download is in flight.
+    pub fn claim_pending_remote_offer(&self) -> Option<(String, u64)> {
+        let mut guard = self.pending_remote_offer.lock().ok()?;
+        let offer = guard.as_mut()?;
+        if offer.requested || offer.offered_at.elapsed() >= Duration::from_secs(15 * 60) {
+            if offer.offered_at.elapsed() >= Duration::from_secs(15 * 60) {
+                *guard = None;
+            }
+            PENDING_REMOTE_FILE_OFFER.store(false, Ordering::Release);
+            return None;
+        }
+        offer.requested = true;
+        PENDING_REMOTE_FILE_OFFER.store(false, Ordering::Release);
+        Some((offer.peer_id.clone(), offer.offer_id))
     }
 
     /// Synchronous single-poll helper (kept for direct tests).
@@ -1213,6 +1481,14 @@ impl AuxSession {
         let _ = self.send_tx.send(AuxOutbound::Clipboard { item, hash });
     }
 
+    pub fn offer_files(&self, meta: FileOfferMeta) {
+        let _ = self.send_tx.send(AuxOutbound::FileOffer(meta));
+    }
+
+    pub fn request_file_offer(&self, offer_id: u64) {
+        let _ = self.send_tx.send(AuxOutbound::RequestFileOffer(offer_id));
+    }
+
     pub fn cancel_transfer(&self) {
         self.cancel.store(true, Ordering::Release);
     }
@@ -1363,7 +1639,7 @@ fn run_aux(
     let mut last_ping = Instant::now();
 
     while !stop.load(Ordering::Acquire) {
-        // 1. Explicit drag-and-drop / send_files / mesh-broadcast clipboard requests
+        // 1. Explicit drag-and-drop / send_files / mesh-broadcast clipboard / on-demand offers
         match send_rx.try_recv() {
             Ok(AuxOutbound::Files(paths)) => {
                 let count = paths.len();
@@ -1374,6 +1650,7 @@ fn run_aux(
                     &mut ch,
                     batch_id,
                     &paths,
+                    "direct",
                     cancel,
                     stop,
                     transfer_slot,
@@ -1385,6 +1662,45 @@ fn run_aux(
                             "peer": peer_tag,
                             "roots": count,
                             "via": "explicit",
+                        }),
+                    );
+                }
+                last_ping = Instant::now();
+            }
+            Ok(AuxOutbound::FileOffer(meta)) => {
+                let hdr = serde_json::to_vec(&AuxHeader::FileOffer {
+                    offer_id: meta.offer_id,
+                    display_name: meta.display_name.clone(),
+                    total_files: meta.total_files,
+                    total_bytes: meta.total_bytes,
+                    hash: meta.hash.clone(),
+                })?;
+                write_encrypted(&mut stream, &mut ch, &hdr)?;
+                stream.flush()?;
+                if let Some(log) = log {
+                    log.write(
+                        "aux_file_offer_sent",
+                        serde_json::json!({
+                            "peer": peer_tag,
+                            "offer_id": meta.offer_id,
+                            "files": meta.total_files,
+                            "bytes": meta.total_bytes,
+                        }),
+                    );
+                }
+                last_remote_write = None;
+                last_ping = Instant::now();
+            }
+            Ok(AuxOutbound::RequestFileOffer(offer_id)) => {
+                let hdr = serde_json::to_vec(&AuxHeader::FileRequest { offer_id })?;
+                write_encrypted(&mut stream, &mut ch, &hdr)?;
+                stream.flush()?;
+                if let Some(log) = log {
+                    log.write(
+                        "aux_file_request_sent",
+                        serde_json::json!({
+                            "peer": peer_tag,
+                            "offer_id": offer_id,
                         }),
                     );
                 }
@@ -1405,6 +1721,7 @@ fn run_aux(
                             &mut ch,
                             batch_id,
                             &paths,
+                            "direct",
                             cancel,
                             stop,
                             transfer_slot,
@@ -1469,6 +1786,7 @@ fn run_aux(
                                         &mut ch,
                                         batch_id,
                                         &paths,
+                                        "direct",
                                         cancel,
                                         stop,
                                         transfer_slot,
@@ -1545,7 +1863,71 @@ fn run_aux(
         // 4. Receive incoming remote clipboard, file batch, or Caps/IME state
         if let Some(plain) = read_encrypted_nonfatal(&mut stream, &mut ch)? {
             match serde_json::from_slice::<AuxHeader>(&plain) {
-                Ok(AuxHeader::Ping) | Ok(AuxHeader::FileCancel { .. }) => {}
+                Ok(AuxHeader::Ping) | Ok(AuxHeader::FileCancel { .. }) | Ok(AuxHeader::Unknown) => {}
+                Ok(AuxHeader::FileOffer {
+                    offer_id,
+                    display_name,
+                    total_files,
+                    total_bytes,
+                    hash,
+                }) => {
+                    if clipboard_enabled.load(Ordering::Relaxed)
+                        && let Some(ref hub) = mesh_hub
+                    {
+                        hub.set_remote_file_offer(PendingRemoteOffer {
+                            peer_id: expected_remote_id.to_string(),
+                            offer_id,
+                            display_name,
+                            total_files,
+                            total_bytes,
+                            hash,
+                            offered_at: Instant::now(),
+                            requested: false,
+                        });
+                    }
+                    if let Some(log) = log {
+                        log.write(
+                            "aux_file_offer_recv",
+                            serde_json::json!({
+                                "peer": peer_tag,
+                                "offer_id": offer_id,
+                                "files": total_files,
+                                "bytes": total_bytes,
+                            }),
+                        );
+                    }
+                }
+                Ok(AuxHeader::FileRequest { offer_id }) => {
+                    if let Some(ref hub) = mesh_hub
+                        && let Some(paths) = hub.lookup_local_file_offer(offer_id)
+                    {
+                        let count = paths.len();
+                        let batch_id = next_batch_id;
+                        next_batch_id += 1;
+                        send_file_batch(
+                            &mut stream,
+                            &mut ch,
+                            batch_id,
+                            &paths,
+                            "paste",
+                            cancel,
+                            stop,
+                            transfer_slot,
+                        )?;
+                        if let Some(log) = log {
+                            log.write(
+                                "aux_file_sent",
+                                serde_json::json!({
+                                    "peer": peer_tag,
+                                    "roots": count,
+                                    "via": "on_demand_paste",
+                                    "offer_id": offer_id,
+                                }),
+                            );
+                        }
+                        last_ping = Instant::now();
+                    }
+                }
                 Ok(AuxHeader::InputState {
                     caps_lock,
                     ime_chinese,
@@ -1574,10 +1956,11 @@ fn run_aux(
                     let item = recv_clipboard_item(&mut stream, &mut ch, &format, &hash, len)?;
                     let mut write_ok = false;
                     if clipboard_enabled.load(Ordering::Relaxed) {
-                        last_remote_write = Some((hash.clone(), Instant::now()));
                         if let Some(ref hub) = mesh_hub {
+                            hub.clear_remote_file_offer();
                             hub.begin_remote_clipboard_write(hash.clone());
                         }
+                        last_remote_write = Some((hash.clone(), Instant::now()));
                         write_ok = clipboard::write(&item);
                         if write_ok {
                             last_token = clipboard::change_token();
@@ -1603,25 +1986,36 @@ fn run_aux(
                     total_files,
                     total_bytes,
                     display_name,
+                    purpose,
                 }) => {
-                    if let Some(saved_paths) = recv_file_batch(
+                    let is_paste = purpose == "paste";
+                    let dest_dir = if is_paste {
+                        paste_staging_dir(batch_id)?
+                    } else {
+                        receive_dir.clone()
+                    };
+                    let recv_res = recv_file_batch(
                         &mut stream,
                         &mut ch,
-                        &receive_dir,
+                        &dest_dir,
                         batch_id,
                         total_files,
                         total_bytes,
                         display_name,
+                        if is_paste { "paste" } else { "direct" },
                         cancel,
                         stop,
                         transfer_slot,
-                    )? && !saved_paths.is_empty()
+                    )?;
+                    if let Some(saved_paths) = recv_res
+                        && !saved_paths.is_empty()
                     {
                         let saved_count = saved_paths.len();
                         let clip_item = ClipboardItem::Files(saved_paths);
                         let hash = clip_item.hash_hex();
                         last_remote_write = Some((hash.clone(), Instant::now()));
                         if let Some(ref hub) = mesh_hub {
+                            hub.clear_remote_file_offer();
                             hub.begin_remote_clipboard_write(hash.clone());
                         }
                         let write_ok = clipboard::write(&clip_item);
@@ -1631,6 +2025,13 @@ fn run_aux(
                                 hub.finish_remote_clipboard_write(hash);
                             }
                         }
+                        let mut paste_ok = false;
+                        if is_paste && write_ok {
+                            // Give Windows 11 Explorer / Finder WM_CLIPBOARDUPDATE time to
+                            // refresh its paste command state before triggering Ctrl+V / Cmd+V.
+                            thread::sleep(Duration::from_millis(60));
+                            paste_ok = clipboard::trigger_paste();
+                        }
                         if let Some(log) = log {
                             log.write(
                                 "aux_file_recv",
@@ -1638,9 +2039,18 @@ fn run_aux(
                                     "peer": peer_tag,
                                     "files": saved_count,
                                     "bytes": total_bytes,
+                                    "purpose": if is_paste { "paste" } else { "direct" },
                                     "clipboard_ok": write_ok,
+                                    "auto_paste_ok": paste_ok,
+                                    "fg_class": clipboard::foreground_window_debug(),
                                 }),
                             );
+                        }
+                    } else if is_paste {
+                        // Clean up empty/cancelled staging folder
+                        let _ = fs::remove_dir_all(&dest_dir);
+                        if let Some(ref hub) = mesh_hub {
+                            hub.clear_remote_file_offer();
                         }
                     }
                 }
@@ -1734,6 +2144,7 @@ mod tests {
                 total_files,
                 total_bytes,
                 display_name,
+                purpose,
             } = serde_json::from_slice(&hdr_bytes).unwrap()
             else {
                 panic!("expected FileBatchStart");
@@ -1749,6 +2160,7 @@ mod tests {
                 total_files,
                 total_bytes,
                 display_name,
+                &purpose,
                 &cancel,
                 &stop,
                 &slot,
@@ -1769,6 +2181,7 @@ mod tests {
             &mut ch,
             1,
             &[src_dir.join("big.bin"), src_dir.join("nested")],
+            "paste",
             &cancel,
             &stop,
             &slot,
@@ -1801,5 +2214,49 @@ mod tests {
         st.last_remote_write = Some((hash.clone(), Instant::now() - Duration::from_secs(3)));
         assert!(!should_suppress_echo(&mut st, &hash));
         assert!(st.last_remote_write.is_none());
+    }
+
+    #[test]
+    fn pending_file_offer_is_claimed_once_and_cleared_on_local_copy() {
+        let hub = AuxMeshHub::start(
+            None,
+            "a".repeat(64),
+            None,
+            Arc::new(AtomicBool::new(true)),
+        );
+        assert!(!hub.has_pending_remote_offer());
+        hub.set_remote_file_offer(PendingRemoteOffer {
+            peer_id: "peer-1".into(),
+            offer_id: 42,
+            display_name: "demo.zip".into(),
+            total_files: 1,
+            total_bytes: 1024,
+            hash: "abc".into(),
+            offered_at: Instant::now(),
+            requested: false,
+        });
+        assert!(hub.has_pending_remote_offer());
+        assert!(has_pending_remote_file_offer());
+        // Claiming once succeeds and prevents duplicate paste requests
+        assert_eq!(hub.claim_pending_remote_offer(), Some(("peer-1".into(), 42)));
+        assert!(!hub.has_pending_remote_offer());
+        assert_eq!(hub.claim_pending_remote_offer(), None);
+
+        // Clearing by peer ID clears matching offers
+        hub.set_remote_file_offer(PendingRemoteOffer {
+            peer_id: "peer-2".into(),
+            offer_id: 99,
+            display_name: "slides.pdf".into(),
+            total_files: 1,
+            total_bytes: 2048,
+            hash: "def".into(),
+            offered_at: Instant::now(),
+            requested: false,
+        });
+        hub.clear_remote_file_offer_from("peer-1");
+        assert!(hub.has_pending_remote_offer());
+        hub.clear_remote_file_offer_from("peer-2");
+        assert!(!hub.has_pending_remote_offer());
+        hub.stop();
     }
 }

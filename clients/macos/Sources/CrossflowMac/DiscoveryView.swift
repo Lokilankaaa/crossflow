@@ -76,6 +76,7 @@ final class DiscoveryAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     let devices = DeviceModel()
     let peer = PeerMeshModel()
     let updater = AppUpdater()
+    private let transferHud = TransferHudController()
     private var awaitingShutdown = false
     private var statusItem: NSStatusItem?
     private var statusMenuItem: NSMenuItem?
@@ -102,7 +103,15 @@ final class DiscoveryAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupStatusBarItem()
         peer.onStatusChange = { [weak self] in
-            self?.refreshMenuBar()
+            guard let self else { return }
+            self.refreshMenuBar()
+            self.transferHud.update(
+                self.peer.transfer,
+                onCancel: { [weak self] in self?.peer.cancelTransfer() },
+                onOpenFolder: { dir in
+                    NSWorkspace.shared.open(URL(fileURLWithPath: dir))
+                }
+            )
         }
         peer.startIfNeeded()
         updater.scheduleSilentStartupCheck()
