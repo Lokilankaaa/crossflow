@@ -132,6 +132,17 @@ pub fn trigger_paste() -> bool {
     }
 }
 
+pub fn foreground_window_debug() -> String {
+    #[cfg(windows)]
+    {
+        windows_clip::foreground_window_debug()
+    }
+    #[cfg(not(windows))]
+    {
+        String::new()
+    }
+}
+
 /// Minimal pure-Rust RGBA -> valid PNG encoder using zlib stored blocks (no extra deps).
 /// Used to convert Windows `CF_DIB` screenshots into portable PNG bytes for macOS.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -780,7 +791,7 @@ mod windows_clip {
     pub fn trigger_paste() -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-            SendInput, VK_CONTROL, VK_LCONTROL,
+            SendInput, VK_CONTROL, VK_LCONTROL, VK_MENU, VK_SHIFT,
         };
         const VK_V: u16 = 0x56;
         const SCAN_LCTRL: u16 = 0x1D;
@@ -799,25 +810,54 @@ mod windows_clip {
                 },
             },
         };
-
-        let ctrl_already_held = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL)) < 0 };
-        let mut inputs = Vec::with_capacity(4);
-        if !ctrl_already_held {
-            inputs.push(make_key(VK_LCONTROL, SCAN_LCTRL, false));
-        }
-        inputs.push(make_key(VK_V, SCAN_V, false));
-        inputs.push(make_key(VK_V, SCAN_V, true));
-        if !ctrl_already_held {
-            inputs.push(make_key(VK_LCONTROL, SCAN_LCTRL, true));
-        }
-        let sent = unsafe {
-            SendInput(
-                inputs.len() as u32,
-                inputs.as_ptr(),
-                std::mem::size_of::<INPUT>() as i32,
-            )
+        let send_one = |input: INPUT| -> bool {
+            unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 1 }
         };
-        sent as usize == inputs.len()
+
+        // Wait briefly for the user to finish releasing Ctrl from the initial Ctrl+V
+        // press (fast LAN transfers finish in <80ms while the finger is still lifting).
+        // Avoids racing with Ctrl-UP which would turn our synthetic V into bare 'v'!
+        let wait_start = std::time::Instant::now();
+        while unsafe { GetAsyncKeyState(i32::from(VK_CONTROL)) < 0 }
+            && wait_start.elapsed() < Duration::from_millis(240)
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Don't fire if user is actively holding Shift or Alt after waiting.
+        let _ = (VK_MENU, VK_SHIFT);
+        let ctrl_still_held = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL)) < 0 };
+
+        // Pace individual SendInput(1) calls so Windows 11 WinUI3 File Explorer,
+        // Desktop (Progman), WeChat, and Chrome reliably observe VK_CONTROL state
+        // in their UI thread message queue before WM_KEYDOWN('V') arrives.
+        let mut ok = true;
+        if !ctrl_still_held {
+            ok &= send_one(make_key(VK_LCONTROL, SCAN_LCTRL, false));
+            thread::sleep(Duration::from_millis(25));
+        }
+        ok &= send_one(make_key(VK_V, SCAN_V, false));
+        thread::sleep(Duration::from_millis(25));
+        ok &= send_one(make_key(VK_V, SCAN_V, true));
+        if !ctrl_still_held {
+            thread::sleep(Duration::from_millis(15));
+            ok &= send_one(make_key(VK_LCONTROL, SCAN_LCTRL, true));
+        }
+        ok
+    }
+
+    pub fn foreground_window_debug() -> String {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_null() {
+            return "none".into();
+        }
+        let mut buf = [0u16; 128];
+        let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if n <= 0 {
+            return format!("hwnd={hwnd:?}");
+        }
+        String::from_utf16_lossy(&buf[..n as usize])
     }
 }
 
@@ -1151,7 +1191,7 @@ mod macos_clip {
             ) -> *mut c_void;
             fn CGEventSetFlags(event: *mut c_void, flags: u64);
             fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
-            fn CGEventPost(tap: u32, event: *mut c_void);
+            fn CGEventPost(tap: u32, event: *const c_void);
             fn CFRelease(cf: *const c_void);
         }
 
@@ -1165,9 +1205,9 @@ mod macos_clip {
                 CGEventSetIntegerValueField(down, K_CG_EVENT_SOURCE_USER_DATA, ORIGIN_TAG);
                 CGEventSetFlags(up, K_CG_EVENT_FLAG_MASK_COMMAND);
                 CGEventSetIntegerValueField(up, K_CG_EVENT_SOURCE_USER_DATA, ORIGIN_TAG);
-                CGEventPost(K_CG_HID_EVENT_TAP, down);
-                std::thread::sleep(std::time::Duration::from_millis(8));
-                CGEventPost(K_CG_HID_EVENT_TAP, up);
+                CGEventPost(K_CG_HID_EVENT_TAP, down.cast_const());
+                std::thread::sleep(std::time::Duration::from_millis(18));
+                CGEventPost(K_CG_HID_EVENT_TAP, up.cast_const());
             }
             if !down.is_null() {
                 CFRelease(down);

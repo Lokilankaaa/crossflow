@@ -2027,8 +2027,9 @@ fn run_aux(
                         }
                         let mut paste_ok = false;
                         if is_paste && write_ok {
-                            // Brief flush so OS clipboard data is visible to foreground Explorer/Finder/WeChat.
-                            thread::sleep(Duration::from_millis(35));
+                            // Give Windows 11 Explorer / Finder WM_CLIPBOARDUPDATE time to
+                            // refresh its paste command state before triggering Ctrl+V / Cmd+V.
+                            thread::sleep(Duration::from_millis(60));
                             paste_ok = clipboard::trigger_paste();
                         }
                         if let Some(log) = log {
@@ -2041,6 +2042,7 @@ fn run_aux(
                                     "purpose": if is_paste { "paste" } else { "direct" },
                                     "clipboard_ok": write_ok,
                                     "auto_paste_ok": paste_ok,
+                                    "fg_class": clipboard::foreground_window_debug(),
                                 }),
                             );
                         }
