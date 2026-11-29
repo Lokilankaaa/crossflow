@@ -100,14 +100,17 @@ struct TransferStatusInfo: Sendable, Equatable, Decodable {
     let filesTotal: Int
     let savedDir: String?
     let error: String?
+    let purpose: String?
+    let bytesPerSec: UInt64?
 
     enum CodingKeys: String, CodingKey {
-        case direction, state, name, error
+        case direction, state, name, error, purpose
         case bytesDone = "bytes_done"
         case bytesTotal = "bytes_total"
         case filesDone = "files_done"
         case filesTotal = "files_total"
         case savedDir = "saved_dir"
+        case bytesPerSec = "bytes_per_sec"
     }
 }
 

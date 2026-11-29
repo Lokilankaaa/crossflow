@@ -50,7 +50,9 @@ internal sealed record TransferStatusInfo(
     [property: JsonPropertyName("files_done")] int FilesDone,
     [property: JsonPropertyName("files_total")] int FilesTotal,
     [property: JsonPropertyName("saved_dir")] string? SavedDir,
-    [property: JsonPropertyName("error")] string? Error);
+    [property: JsonPropertyName("error")] string? Error,
+    [property: JsonPropertyName("purpose")] string? Purpose = null,
+    [property: JsonPropertyName("bytes_per_sec")] ulong BytesPerSec = 0);
 
 internal sealed record ManualPeerInfo(
     [property: JsonPropertyName("address")] string Address,

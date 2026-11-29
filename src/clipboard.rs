@@ -113,6 +113,25 @@ pub fn write(item: &ClipboardItem) -> bool {
     }
 }
 
+/// Synthesizes a native OS paste chord (`Ctrl+V` on Windows, `Cmd+V` on macOS)
+/// into the current foreground window after an on-demand remote file transfer
+/// finishes writing staged paths to the OS clipboard. Tagged with Crossflow's
+/// `INPUT_ORIGIN_TAG` so local capture hooks never re-intercept it.
+pub fn trigger_paste() -> bool {
+    #[cfg(windows)]
+    {
+        windows_clip::trigger_paste()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_clip::trigger_paste()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        false
+    }
+}
+
 /// Minimal pure-Rust RGBA -> valid PNG encoder using zlib stored blocks (no extra deps).
 /// Used to convert Windows `CF_DIB` screenshots into portable PNG bytes for macOS.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -757,6 +776,49 @@ mod windows_clip {
             }
         }
     }
+
+    pub fn trigger_paste() -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+            SendInput, VK_CONTROL, VK_LCONTROL,
+        };
+        const VK_V: u16 = 0x56;
+        const SCAN_LCTRL: u16 = 0x1D;
+        const SCAN_V: u16 = 0x2F;
+        const ORIGIN_TAG: usize = 0x4352_4657;
+
+        let make_key = |vk: u16, scan: u16, up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: scan,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dwExtraInfo: ORIGIN_TAG,
+                },
+            },
+        };
+
+        let ctrl_already_held = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL)) < 0 };
+        let mut inputs = Vec::with_capacity(4);
+        if !ctrl_already_held {
+            inputs.push(make_key(VK_LCONTROL, SCAN_LCTRL, false));
+        }
+        inputs.push(make_key(VK_V, SCAN_V, false));
+        inputs.push(make_key(VK_V, SCAN_V, true));
+        if !ctrl_already_held {
+            inputs.push(make_key(VK_LCONTROL, SCAN_LCTRL, true));
+        }
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
+        sent as usize == inputs.len()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1069,6 +1131,54 @@ mod macos_clip {
                     msg1_id_bool(pb, sel_registerName(c"writeObjects:".as_ptr()), arr)
                 }
             }
+        }
+    }
+
+    pub fn trigger_paste() -> bool {
+        const K_CG_HID_EVENT_TAP: u32 = 0;
+        const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+        const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
+        const ORIGIN_TAG: i64 = 0x4352_4657;
+        const KVK_ANSI_V: u16 = 9;
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+            fn CGEventCreateKeyboardEvent(
+                source: *mut c_void,
+                virtual_key: u16,
+                key_down: bool,
+            ) -> *mut c_void;
+            fn CGEventSetFlags(event: *mut c_void, flags: u64);
+            fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+            fn CGEventPost(tap: u32, event: *mut c_void);
+            fn CFRelease(cf: *const c_void);
+        }
+
+        unsafe {
+            let source = CGEventSourceCreate(1); // kCGEventSourceStateHIDSystemState
+            let down = CGEventCreateKeyboardEvent(source, KVK_ANSI_V, true);
+            let up = CGEventCreateKeyboardEvent(source, KVK_ANSI_V, false);
+            let ok = !down.is_null() && !up.is_null();
+            if ok {
+                CGEventSetFlags(down, K_CG_EVENT_FLAG_MASK_COMMAND);
+                CGEventSetIntegerValueField(down, K_CG_EVENT_SOURCE_USER_DATA, ORIGIN_TAG);
+                CGEventSetFlags(up, K_CG_EVENT_FLAG_MASK_COMMAND);
+                CGEventSetIntegerValueField(up, K_CG_EVENT_SOURCE_USER_DATA, ORIGIN_TAG);
+                CGEventPost(K_CG_HID_EVENT_TAP, down);
+                std::thread::sleep(std::time::Duration::from_millis(8));
+                CGEventPost(K_CG_HID_EVENT_TAP, up);
+            }
+            if !down.is_null() {
+                CFRelease(down);
+            }
+            if !up.is_null() {
+                CFRelease(up);
+            }
+            if !source.is_null() {
+                CFRelease(source);
+            }
+            ok
         }
     }
 }

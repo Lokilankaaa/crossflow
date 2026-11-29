@@ -185,6 +185,7 @@ internal sealed class MainWindow : Window
     private readonly Button transferActionButton = new();
     private string? transferSavedDir;
     private string? lastNotifiedTransferKey;
+    private TransferHudWindow? transferHud;
     private readonly Canvas canvas = new();
     private readonly TextBlock footerStatus = new();
 
@@ -846,6 +847,8 @@ internal sealed class MainWindow : Window
         {
             closing = true;
             StopHotkeyMousePoll();
+            transferHud?.Dispose();
+            transferHud = null;
             trayIcon?.Dispose();
             trayIcon = null;
             await peerMesh.StopAsync();
@@ -1840,6 +1843,8 @@ internal sealed class MainWindow : Window
         try
         {
             StopHotkeyMousePoll();
+            transferHud?.Dispose();
+            transferHud = null;
             trayIcon?.Dispose();
             trayIcon = null;
             await peerMesh.StopAsync();
@@ -2063,12 +2068,16 @@ internal sealed class MainWindow : Window
 
         if (xfer.State == "completed")
         {
+            bool isPaste = string.Equals(xfer.Purpose, "paste", StringComparison.OrdinalIgnoreCase);
+            // On-demand paste transfers already display the sleek floating HUD ("已粘贴：...")
+            // directly at the bottom-right corner without spamming a redundant Downloads toast.
+            if (isPaste) return;
             if (xfer.Direction == "receiving")
             {
                 string saveHint = string.IsNullOrWhiteSpace(xfer.SavedDir) ? "" : $"\n已保存至 {xfer.SavedDir}";
                 trayIcon?.ShowNotification(
                     "Crossflow · 文件已接收",
-                    $"{xfer.Name} 已就绪，可直接按 Ctrl+V 粘贴到任意文件夹或聊天框{saveHint}");
+                    $"{xfer.Name} 已接收完成{saveHint}");
             }
             else if (!AppWindow.IsVisible)
             {
@@ -2094,6 +2103,27 @@ internal sealed class MainWindow : Window
                 || snap.Error.StartsWith("连接验证失败", StringComparison.Ordinal));
         string titleText = ResolveStatusTitle(snap, isAuthMismatch);
         UpdateTrayFromSnapshot(snap, isAuthMismatch, titleText);
+
+        // Always update the non-activating floating progress HUD even when MainWindow
+        // is minimized/hidden to tray so users see real-time progress on paste & transfers.
+        if (snap.Transfer is not null || transferHud is not null)
+        {
+            transferHud ??= new TransferHudWindow(
+                onCancel: () => DispatcherQueue.TryEnqueue(async () => await peerMesh.CancelTransferAsync()),
+                onOpenFolder: dir => DispatcherQueue.TryEnqueue(() =>
+                {
+                    try
+                    {
+                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                        {
+                            FileName = dir,
+                            UseShellExecute = true
+                        });
+                    }
+                    catch { }
+                }));
+            transferHud.Update(snap.Transfer);
+        }
 
         // Skip heavy XAML tree mutations and canvas redraws while hidden in the tray;
         // ShowAndActivate() refreshes the full window instantaneously on reopen.
@@ -2240,22 +2270,28 @@ internal sealed class MainWindow : Window
         }
         transferBar.Visibility = Visibility.Visible;
         transferSavedDir = xfer.SavedDir;
-        string dirLabel = xfer.Direction == "sending" ? "正在发送" : "正在接收";
+        bool isPaste = string.Equals(xfer.Purpose, "paste", StringComparison.OrdinalIgnoreCase);
+        string dirLabel = xfer.Direction == "sending" ? "正在发送" : (isPaste ? "正在粘贴" : "正在接收");
         double pct = xfer.BytesTotal > 0 ? Math.Min(100.0, xfer.BytesDone * 100.0 / xfer.BytesTotal) : (xfer.State == "completed" ? 100.0 : 0.0);
         transferProgress.Value = pct;
         transferProgress.Visibility = xfer.State == "active" ? Visibility.Visible : Visibility.Collapsed;
+        string speedText = xfer.BytesPerSec > 0 ? $" · {FormatBytes(xfer.BytesPerSec)}/s" : "";
 
         switch (xfer.State)
         {
             case "active":
                 transferTitle.Text = $"{dirLabel}：{xfer.Name}";
-                transferDetail.Text = $"{FormatBytes(xfer.BytesDone)} / {FormatBytes(xfer.BytesTotal)} · {pct:0}%（{xfer.FilesDone}/{xfer.FilesTotal}）";
+                transferDetail.Text = $"{FormatBytes(xfer.BytesDone)} / {FormatBytes(xfer.BytesTotal)} · {pct:0}%{speedText}（{xfer.FilesDone}/{xfer.FilesTotal}）";
                 transferActionButton.Content = "取消";
                 transferActionButton.Visibility = Visibility.Visible;
                 break;
             case "completed":
-                transferTitle.Text = xfer.Direction == "sending" ? $"已发送：{xfer.Name}" : $"已接收：{xfer.Name}（可直接粘贴）";
-                transferDetail.Text = xfer.SavedDir is not null ? $"已保存至 {xfer.SavedDir}" : $"{FormatBytes(xfer.BytesTotal)} · 校验通过";
+                transferTitle.Text = xfer.Direction == "sending"
+                    ? $"已发送：{xfer.Name}"
+                    : (isPaste ? $"已粘贴：{xfer.Name}" : $"已接收：{xfer.Name}");
+                transferDetail.Text = xfer.SavedDir is not null
+                    ? $"已保存至 {xfer.SavedDir}"
+                    : (isPaste ? $"{FormatBytes(xfer.BytesTotal)} · 已粘贴到当前位置" : $"{FormatBytes(xfer.BytesTotal)} · 校验通过");
                 transferActionButton.Content = "打开文件夹";
                 transferActionButton.Visibility = xfer.SavedDir is not null ? Visibility.Visible : Visibility.Collapsed;
                 break;

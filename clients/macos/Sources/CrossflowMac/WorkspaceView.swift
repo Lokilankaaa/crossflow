@@ -1405,20 +1405,28 @@ struct WorkspaceView: View {
     }
 
     private func transferTitle(_ xfer: TransferStatusInfo) -> String {
+        let isPaste = (xfer.purpose ?? "") == "paste"
         switch xfer.state {
-        case "active": return (xfer.direction == "sending" ? "正在发送：" : "正在接收：") + xfer.name
-        case "completed": return xfer.direction == "sending" ? "已发送：\(xfer.name)" : "已接收：\(xfer.name)（可直接粘贴）"
+        case "active":
+            let prefix = xfer.direction == "sending" ? "正在发送：" : (isPaste ? "正在粘贴：" : "正在接收：")
+            return prefix + xfer.name
+        case "completed":
+            if xfer.direction == "sending" { return "已发送：\(xfer.name)" }
+            return isPaste ? "已粘贴：\(xfer.name)" : "已接收：\(xfer.name)"
         case "cancelled": return "已取消传输：\(xfer.name)"
         default: return "传输失败：\(xfer.name)"
         }
     }
 
     private func transferSubtitle(_ xfer: TransferStatusInfo, pct: Double) -> String {
+        let isPaste = (xfer.purpose ?? "") == "paste"
+        let speed = (xfer.bytesPerSec ?? 0) > 0 ? " · \(formatBytes(xfer.bytesPerSec ?? 0))/s" : ""
         switch xfer.state {
         case "active":
-            return "\(formatBytes(xfer.bytesDone)) / \(formatBytes(xfer.bytesTotal)) · \(Int(pct * 100))%（\(xfer.filesDone)/\(xfer.filesTotal)）"
+            return "\(formatBytes(xfer.bytesDone)) / \(formatBytes(xfer.bytesTotal)) · \(Int(pct * 100))%\(speed)（\(xfer.filesDone)/\(xfer.filesTotal)）"
         case "completed":
             if let dir = xfer.savedDir { return "已保存至 \(dir)" }
+            if isPaste { return "\(formatBytes(xfer.bytesTotal)) · 已粘贴到当前位置" }
             return "\(formatBytes(xfer.bytesTotal)) · 校验通过"
         case "cancelled":
             return "临时文件已清理"

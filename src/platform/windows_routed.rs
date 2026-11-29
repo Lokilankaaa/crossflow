@@ -632,6 +632,31 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
                     }
                 }
 
+                // On-demand cross-device file paste: when focus is local and a remote peer
+                // offered copied files, intercept pure Ctrl+V to pull the files first and
+                // auto-paste into the exact foreground window once ready.
+                if !remote
+                    && down
+                    && resolved_usage == Some(0x19)
+                    && vk < state.policy.hotkey_suppressed.len()
+                    && crate::aux_channel::has_pending_remote_file_offer()
+                {
+                    let was_down = state.policy.physical[vk];
+                    let ctrl = modifier_physically_down(&state.policy, false, &[0x11, 0xA2, 0xA3]);
+                    let alt = modifier_physically_down(&state.policy, false, &[0x12, 0xA4, 0xA5]);
+                    let shift = modifier_physically_down(&state.policy, false, &[0x10, 0xA0, 0xA1]);
+                    let meta = modifier_physically_down(&state.policy, false, &[0x5B, 0x5C]);
+                    if !was_down && ctrl && !alt && !shift && !meta {
+                        state.policy.physical[vk] = true;
+                        state.policy.hotkey_suppressed[vk] = true;
+                        crate::aux_channel::signal_local_paste_trigger();
+                        return Decision {
+                            suppress: true,
+                            command: None,
+                        };
+                    }
+                }
+
                 let decision = state
                     .policy
                     .transition(vk, down, remote, true, !has_engine);
