@@ -791,20 +791,23 @@ mod windows_clip {
     pub fn trigger_paste() -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-            SendInput, VK_CONTROL, VK_LCONTROL, VK_MENU, VK_SHIFT,
+            KEYEVENTF_SCANCODE, SendInput, VK_CONTROL, VK_LCONTROL, VK_RCONTROL,
         };
-        const VK_V: u16 = 0x56;
         const SCAN_LCTRL: u16 = 0x1D;
         const SCAN_V: u16 = 0x2F;
         const ORIGIN_TAG: usize = 0x4352_4657;
 
-        let make_key = |vk: u16, scan: u16, up: bool| INPUT {
+        // Use pure hardware scancodes (wVk = 0 | KEYEVENTF_SCANCODE) identical to a
+        // physical keyboard and WindowsMouseSink: Windows's kernel translates scan 0x1D
+        // into BOTH VK_LCONTROL and generic VK_CONTROL (0x11), whereas raw wVk=VK_LCONTROL
+        // without KEYEVENTF_SCANCODE is ignored by Progman/Desktop TranslateAccelerator!
+        let make_scan = |scan: u16, up: bool| INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: vk,
+                    wVk: 0,
                     wScan: scan,
-                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                    dwFlags: KEYEVENTF_SCANCODE | if up { KEYEVENTF_KEYUP } else { 0 },
                     time: 0,
                     dwExtraInfo: ORIGIN_TAG,
                 },
@@ -813,51 +816,63 @@ mod windows_clip {
         let send_one = |input: INPUT| -> bool {
             unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 1 }
         };
+        let ctrl_down_now = || unsafe {
+            GetAsyncKeyState(i32::from(VK_CONTROL)) < 0
+                || GetAsyncKeyState(i32::from(VK_LCONTROL)) < 0
+                || GetAsyncKeyState(i32::from(VK_RCONTROL)) < 0
+        };
 
         // Wait briefly for the user to finish releasing Ctrl from the initial Ctrl+V
         // press (fast LAN transfers finish in <80ms while the finger is still lifting).
-        // Avoids racing with Ctrl-UP which would turn our synthetic V into bare 'v'!
         let wait_start = std::time::Instant::now();
-        while unsafe { GetAsyncKeyState(i32::from(VK_CONTROL)) < 0 }
-            && wait_start.elapsed() < Duration::from_millis(240)
-        {
+        while ctrl_down_now() && wait_start.elapsed() < Duration::from_millis(260) {
             thread::sleep(Duration::from_millis(10));
         }
 
-        // Don't fire if user is actively holding Shift or Alt after waiting.
-        let _ = (VK_MENU, VK_SHIFT);
-        let ctrl_still_held = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL)) < 0 };
-
-        // Pace individual SendInput(1) calls so Windows 11 WinUI3 File Explorer,
-        // Desktop (Progman), WeChat, and Chrome reliably observe VK_CONTROL state
-        // in their UI thread message queue before WM_KEYDOWN('V') arrives.
+        let ctrl_still_held = ctrl_down_now();
         let mut ok = true;
         if !ctrl_still_held {
-            ok &= send_one(make_key(VK_LCONTROL, SCAN_LCTRL, false));
+            ok &= send_one(make_scan(SCAN_LCTRL, false));
             thread::sleep(Duration::from_millis(25));
         }
-        ok &= send_one(make_key(VK_V, SCAN_V, false));
+        ok &= send_one(make_scan(SCAN_V, false));
         thread::sleep(Duration::from_millis(25));
-        ok &= send_one(make_key(VK_V, SCAN_V, true));
+        ok &= send_one(make_scan(SCAN_V, true));
         if !ctrl_still_held {
             thread::sleep(Duration::from_millis(15));
-            ok &= send_one(make_key(VK_LCONTROL, SCAN_LCTRL, true));
+            ok &= send_one(make_scan(SCAN_LCTRL, true));
         }
         ok
     }
 
     pub fn foreground_window_debug() -> String {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+        };
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
         let hwnd = unsafe { GetForegroundWindow() };
-        if hwnd.is_null() {
-            return "none".into();
-        }
-        let mut buf = [0u16; 128];
-        let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-        if n <= 0 {
-            return format!("hwnd={hwnd:?}");
-        }
-        String::from_utf16_lossy(&buf[..n as usize])
+        let cls = if hwnd.is_null() {
+            "none".to_string()
+        } else {
+            let mut buf = [0u16; 128];
+            let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+            if n <= 0 {
+                format!("hwnd={hwnd:?}")
+            } else {
+                String::from_utf16_lossy(&buf[..n as usize])
+            }
+        };
+        let mods = unsafe {
+            let c = u8::from(GetAsyncKeyState(i32::from(VK_CONTROL)) < 0);
+            let s = u8::from(GetAsyncKeyState(i32::from(VK_SHIFT)) < 0);
+            let a = u8::from(GetAsyncKeyState(i32::from(VK_MENU)) < 0);
+            let w = u8::from(
+                GetAsyncKeyState(i32::from(VK_LWIN)) < 0
+                    || GetAsyncKeyState(i32::from(VK_RWIN)) < 0,
+            );
+            format!("c{c}s{s}a{a}w{w}")
+        };
+        format!("{cls}|{mods}")
     }
 }
 
