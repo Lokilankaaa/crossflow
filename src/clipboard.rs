@@ -311,7 +311,39 @@ mod windows_clip {
     #[link(name = "shell32")]
     unsafe extern "system" {
         fn DragQueryFileW(hdrop: *mut c_void, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
+        fn SHParseDisplayName(
+            psz_name: *const u16,
+            pbc: *mut c_void,
+            ppidl: *mut *mut c_void,
+            sfgao_in: u32,
+            psfgao_out: *mut u32,
+        ) -> i32;
+        fn ILFindLastID(pidl: *const c_void) -> *const c_void;
+        fn ILFree(pidl: *mut c_void);
+        fn SHCreateDataObject(
+            pidl_folder: *const c_void,
+            cidl: u32,
+            apidl: *const *const c_void,
+            pdt_inner: *mut c_void,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
     }
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const IID_IDATAOBJECT: Guid = Guid {
+        data1: 0x0000_010E,
+        data2: 0x0000,
+        data3: 0x0000,
+        data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
 
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -356,6 +388,10 @@ mod windows_clip {
             delete_on_release: i32,
             ppstm: *mut *mut c_void,
         ) -> i32;
+        fn OleInitialize(pv_reserved: *mut c_void) -> i32;
+        fn OleUninitialize();
+        fn OleSetClipboard(p_data_obj: *mut c_void) -> i32;
+        fn OleFlushClipboard() -> i32;
     }
 
     #[repr(C)]
@@ -726,7 +762,120 @@ mod windows_clip {
         true
     }
 
+    /// Places files on the Windows clipboard using the exact native Shell `IDataObject`
+    /// pipeline (`SHCreateDataObject` + `OleSetClipboard` + `OleFlushClipboard`) that
+    /// Windows Explorer itself uses on Ctrl+C. Populates `DataObject`, `Shell IDList Array`,
+    /// `CF_HDROP`, `FileNameW`, and `FileGroupDescriptorW` so Windows 11 Desktop (`Progman`),
+    /// File Explorer (`CabinetWClass`), WeChat, QQ, Chrome, and Electron apps ALL accept Ctrl+V!
+    fn write_shell_files_via_ole(paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let Some(parent) = paths[0].parent() else {
+            return false;
+        };
+        if !paths.iter().all(|p| p.parent() == Some(parent)) {
+            return false;
+        }
+        let parent_wide: Vec<u16> = parent
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let file_wides: Vec<Vec<u16>> = paths
+            .iter()
+            .map(|p| {
+                p.to_string_lossy()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect()
+            })
+            .collect();
+
+        // Run on a clean STA thread so OleInitialize always succeeds with S_OK.
+        thread::spawn(move || unsafe {
+            let hr_init = OleInitialize(null_mut());
+            if hr_init < 0 {
+                return false;
+            }
+            let ok = (|| -> bool {
+                let mut dir_pidl: *mut c_void = null_mut();
+                let mut attrs: u32 = 0;
+                if SHParseDisplayName(
+                    parent_wide.as_ptr(),
+                    null_mut(),
+                    &mut dir_pidl,
+                    0,
+                    &mut attrs,
+                ) < 0
+                    || dir_pidl.is_null()
+                {
+                    return false;
+                }
+                let mut owned_pidls: Vec<*mut c_void> = Vec::with_capacity(file_wides.len());
+                let mut child_pidls: Vec<*const c_void> = Vec::with_capacity(file_wides.len());
+                for fw in &file_wides {
+                    let mut fp: *mut c_void = null_mut();
+                    let mut fa: u32 = 0;
+                    if SHParseDisplayName(fw.as_ptr(), null_mut(), &mut fp, 0, &mut fa) >= 0
+                        && !fp.is_null()
+                    {
+                        let child = ILFindLastID(fp);
+                        if !child.is_null() {
+                            owned_pidls.push(fp);
+                            child_pidls.push(child);
+                            continue;
+                        }
+                        ILFree(fp);
+                    }
+                }
+                let mut result = false;
+                if !child_pidls.is_empty() {
+                    let mut data_obj: *mut c_void = null_mut();
+                    if SHCreateDataObject(
+                        dir_pidl,
+                        child_pidls.len() as u32,
+                        child_pidls.as_ptr(),
+                        null_mut(),
+                        &IID_IDATAOBJECT,
+                        &mut data_obj,
+                    ) >= 0
+                        && !data_obj.is_null()
+                    {
+                        for _ in 0..10 {
+                            if OleSetClipboard(data_obj) >= 0 {
+                                let _ = OleFlushClipboard();
+                                result = true;
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        // Release IDataObject (vtable slot 2 = IUnknown::Release)
+                        let vtbl = *(data_obj as *const *const usize);
+                        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                            std::mem::transmute(*vtbl.add(2));
+                        release(data_obj);
+                    }
+                }
+                for fp in owned_pidls {
+                    ILFree(fp);
+                }
+                ILFree(dir_pidl);
+                result
+            })();
+            OleUninitialize();
+            ok
+        })
+        .join()
+        .unwrap_or(false)
+    }
+
     pub fn write(item: &ClipboardItem) -> bool {
+        if let ClipboardItem::Files(paths) = item
+            && write_shell_files_via_ole(paths)
+        {
+            return true;
+        }
         let Some(_guard) = ClipboardGuard::open() else {
             return false;
         };
