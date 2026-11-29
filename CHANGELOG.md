@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased] (`dev`)
 
+_暂无未发布变更。_
+
+---
+
+## [0.4.5] - 2026-11-29
+
 ### Added
 - **跨设备文件「按需粘贴传输」与不抢焦点悬浮进度条 HUD（Windows + macOS）**：
   - 复制文件（`Ctrl+C` / `Cmd+C`）时不再提前偷传或污染 `Downloads/Crossflow`，仅广播约 150 字节轻量元数据通告 `FileOffer`；仅在目标机明确触发粘贴（Windows `Ctrl+V` / macOS `Cmd+V`，无论远端键鼠还是本机键盘）时才发起 `FileRequest` 按需拉取。
