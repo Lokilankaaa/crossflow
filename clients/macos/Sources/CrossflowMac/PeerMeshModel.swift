@@ -656,6 +656,60 @@ final class PeerMeshModel {
     var isSharing: Bool { state == "sharing" && routeEnabled }
     var isConnected: Bool { state == "sharing" || state == "paused" }
 
+    var connectedPeers: [PeerInfo] {
+        let active = peers.filter(\.connected)
+        if !active.isEmpty { return active }
+        if isConnected, let pid = peerDeviceID {
+            let isRemoteFocus = isSharing && focusDeviceID != nil && focusDeviceID != localDeviceID
+            return [PeerInfo(
+                id: pid,
+                name: peerName ?? "远端设备",
+                platform: "windows",
+                connected: true,
+                focused: isRemoteFocus,
+                slot: 1,
+                address: peerAddress,
+                activeChannelLabel: activeChannelLabel,
+                preferredChannel: "auto"
+            )]
+        }
+        return []
+    }
+
+    func peerInfo(for deviceID: String) -> PeerInfo? {
+        peers.first {
+            $0.id == deviceID || deviceID.hasPrefix($0.id) || $0.id.hasPrefix(deviceID)
+        }
+    }
+
+    func deviceDisplayName(for deviceID: String) -> String {
+        if let local = localDeviceID, deviceID == local {
+            return "\(localName) (本机)"
+        }
+        if let matched = peerInfo(for: deviceID) {
+            return matched.name
+        }
+        if let pid = peerDeviceID, deviceID == pid {
+            return peerName ?? "远端设备"
+        }
+        return String(deviceID.prefix(8))
+    }
+
+    func connectedPeersSummary(includeChannelForSingle: Bool = true) -> String {
+        let active = connectedPeers
+        if active.isEmpty { return peerName ?? "远端设备" }
+        if active.count == 1 {
+            let only = active[0]
+            guard includeChannelForSingle, let ch = only.activeChannelLabel, !ch.isEmpty else {
+                return only.name
+            }
+            return "\(only.name) · \(ch)"
+        }
+        let names = active.prefix(3).map(\.name).joined(separator: "、")
+        let suffix = active.count > 3 ? "…" : ""
+        return "\(active.count) 台设备（\(names)\(suffix)）"
+    }
+
     var statusTitle: String {
         switch state {
         case "sharing": "跨屏共享中"
@@ -675,18 +729,33 @@ final class PeerMeshModel {
             return "请在系统设置 → 隐私与安全性 → \(perm) 中允许 Crossflow，然后点击重新检测。"
         }
         if let err = error, !err.isEmpty { return err }
+        let active = connectedPeers
         if state == "sharing" {
-            let route = activeChannelLabel.map { ch in
-                peerAddress.map { "\(ch) · \($0)" } ?? ch
-            } ?? (peerAddress ?? "")
             if let focusDev = focusDeviceID {
-                let devLabel = (focusDev == localDeviceID) ? "这台 Mac" : (peerName ?? "另一台电脑")
+                let isLocal = focusDev == localDeviceID
+                let devLabel = isLocal ? "这台 Mac" : (peerInfo(for: focusDev)?.name ?? peerName ?? "另一台电脑")
+                if active.count > 1 {
+                    if !isLocal, let fp = peerInfo(for: focusDev) {
+                        let route = [fp.activeChannelLabel, fp.address].compactMap { $0 }.joined(separator: " · ")
+                        return route.isEmpty
+                            ? "当前控制：\(devLabel)\n已连接 \(connectedPeersSummary(includeChannelForSingle: false))"
+                            : "当前控制：\(devLabel)（\(route)）\n已连接 \(active.count) 台设备"
+                    }
+                    return "当前控制：\(devLabel)\n已连接 \(connectedPeersSummary(includeChannelForSingle: false))"
+                }
+                let route = [active.first?.activeChannelLabel ?? activeChannelLabel, active.first?.address ?? peerAddress]
+                    .compactMap { $0 }.joined(separator: " · ")
                 return route.isEmpty ? "当前控制：\(devLabel)" : "当前控制：\(devLabel)\n\(route)"
             }
-            return "已连接 \(peerName ?? "远端设备")" + (route.isEmpty ? "" : "（\(route)）")
+            if active.count > 1 {
+                return "已连接 \(connectedPeersSummary(includeChannelForSingle: false))"
+            }
+            let route = [active.first?.activeChannelLabel ?? activeChannelLabel, active.first?.address ?? peerAddress]
+                .compactMap { $0 }.joined(separator: " · ")
+            return "已连接 \(active.first?.name ?? peerName ?? "远端设备")" + (route.isEmpty ? "" : "（\(route)）")
         }
         if state == "paused" {
-            return "已连接 \(peerName ?? "远端设备") · 点击恢复共享"
+            return "已连接 \(connectedPeersSummary(includeChannelForSingle: false)) · 点击恢复共享"
         }
         if state == "searching" {
             return "正在自动搜索附近设备…"

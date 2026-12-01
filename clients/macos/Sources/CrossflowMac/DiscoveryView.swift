@@ -301,14 +301,20 @@ final class DiscoveryAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             statusItem?.button?.image = renderMenuBarIcon(state: visual)
         }
 
-        let peerTag = peer.peerName ?? "远端设备"
-        let chSuffix = peer.activeChannelLabel.map { " · \($0)" } ?? ""
+        let connectedSummary = peer.connectedPeersSummary(includeChannelForSingle: true)
+        let connectedShort = peer.connectedPeersSummary(includeChannelForSingle: false)
+        let focusedLabel: String = {
+            guard let fid = peer.focusDeviceID else { return "这台 Mac" }
+            if fid == peer.localDeviceID { return "这台 Mac" }
+            return peer.peerInfo(for: fid)?.name ?? peer.peerName ?? "远端设备"
+        }()
+
         if peer.isSharing {
-            statusMenuItem?.title = "已连接：\(peerTag)\(chSuffix)"
-            statusItem?.button?.toolTip = "Crossflow · 已连接 \(peerTag)\(chSuffix)"
+            statusMenuItem?.title = "已连接：\(connectedSummary)"
+            statusItem?.button?.toolTip = "Crossflow · 已连接 \(connectedSummary)"
         } else if peer.state == "paused" {
-            statusMenuItem?.title = "已暂停：\(peerTag)"
-            statusItem?.button?.toolTip = "Crossflow · 已暂停"
+            statusMenuItem?.title = "已暂停：\(connectedShort)"
+            statusItem?.button?.toolTip = "Crossflow · 已暂停（\(connectedShort)）"
         } else {
             statusMenuItem?.title = "状态：\(peer.statusTitle)"
             statusItem?.button?.toolTip = "Crossflow · \(peer.statusTitle)"
@@ -317,7 +323,7 @@ final class DiscoveryAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         if let focusItem = focusMenuItem {
             if peer.isSharing, peer.focusDeviceID != nil {
                 let lockTag = peer.screenLocked ? "（已锁定）" : ""
-                focusItem.title = "当前焦点：\(isRemoteFocus ? peerTag : "这台 Mac")\(lockTag)"
+                focusItem.title = "当前焦点：\(focusedLabel)\(lockTag)"
                 focusItem.isHidden = false
             } else {
                 focusItem.isHidden = true
@@ -332,20 +338,7 @@ final class DiscoveryAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             toggleItem.title = peer.isSharing ? "暂停共享" : "恢复共享"
         }
 
-        var activePeers = peer.peers.filter(\.connected)
-        if activePeers.isEmpty, peer.isConnected, let pid = peer.peerDeviceID {
-            activePeers = [PeerInfo(
-                id: pid,
-                name: peerTag,
-                platform: "windows",
-                connected: true,
-                focused: isRemoteFocus,
-                slot: 1,
-                address: peer.peerAddress,
-                activeChannelLabel: peer.activeChannelLabel,
-                preferredChannel: "auto"
-            )]
-        }
+        let activePeers = peer.connectedPeers
 
         quickJumpParentItem?.isHidden = !(peer.isSharing && !activePeers.isEmpty)
         screenLockMenuItem?.state = peer.screenLocked ? .on : .off

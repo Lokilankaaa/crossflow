@@ -1521,7 +1521,7 @@ internal sealed class MainWindow : Window
 
         var titleStack = new StackPanel { Spacing = 4 };
         titleStack.Children.Add(Text("屏幕排列", "title"));
-        titleStack.Children.Add(Text("拖动任意屏幕贴合相邻边缘，松手后自动同步到双方设备。", "caption", true));
+        titleStack.Children.Add(Text("拖动任意屏幕自由摆放或贴合边缘，松手后自动同步到全部设备（按住 Alt 关闭磁吸）。", "caption", true));
         header.Children.Add(titleStack);
 
         var tools = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
@@ -1974,6 +1974,44 @@ internal sealed class MainWindow : Window
             _ => "等待中"
         };
 
+    private static List<PeerInfo> GetConnectedPeers(PeerMeshSnapshot snap)
+    {
+        var activePeers = snap.Peers.Where(p => p.Connected).ToList();
+        if (activePeers.Count == 0 && snap.PeerDeviceId is not null && snap.State is "sharing" or "paused")
+        {
+            bool isRemoteFocus = snap.State == "sharing"
+                && snap.FocusDeviceId is not null
+                && !string.Equals(snap.FocusDeviceId, snap.LocalDeviceId, StringComparison.Ordinal);
+            activePeers.Add(new PeerInfo(
+                snap.PeerDeviceId,
+                snap.PeerName ?? "远端设备",
+                "peer",
+                true,
+                isRemoteFocus,
+                1,
+                snap.PeerAddress,
+                snap.ActiveChannelLabel,
+                "auto"));
+        }
+        return activePeers;
+    }
+
+    private static string FormatConnectedPeersSummary(IReadOnlyList<PeerInfo> activePeers, PeerMeshSnapshot snap, bool includeChannelForSingle)
+    {
+        if (activePeers.Count == 0)
+            return snap.PeerName ?? "远端设备";
+        if (activePeers.Count == 1)
+        {
+            var only = activePeers[0];
+            if (!includeChannelForSingle) return only.Name;
+            string suffix = only.ActiveChannelLabel is { Length: > 0 } ch ? $" · {ch}" : "";
+            return $"{only.Name}{suffix}";
+        }
+        string names = string.Join("、", activePeers.Take(3).Select(p => p.Name));
+        if (activePeers.Count > 3) names += "…";
+        return $"{activePeers.Count} 台设备（{names}）";
+    }
+
     private void UpdateTrayFromSnapshot(PeerMeshSnapshot snap, bool isAuthMismatch, string titleText)
     {
         bool isRemoteFocus = snap.State == "sharing"
@@ -1987,12 +2025,17 @@ internal sealed class MainWindow : Window
                     ? TrayVisualState.Connected
                     : TrayVisualState.Searching;
 
-        string peerTag = snap.PeerName ?? "远端设备";
-        string channelSuffix = snap.ActiveChannelLabel is not null ? $" · {snap.ActiveChannelLabel}" : "";
+        var activePeers = GetConnectedPeers(snap);
+        string connectedSummary = FormatConnectedPeersSummary(activePeers, snap, includeChannelForSingle: true);
+        string connectedShort = FormatConnectedPeersSummary(activePeers, snap, includeChannelForSingle: false);
+        string focusedLabel = isRemoteFocus && snap.FocusDeviceId is not null
+            ? DeviceName(snap.FocusDeviceId, snap)
+            : "这台电脑";
+
         string trayTip = snap.State switch
         {
-            "sharing" => $"Crossflow · 已连接 {peerTag}{channelSuffix}",
-            "paused" => $"Crossflow · 已暂停（{peerTag}）",
+            "sharing" => $"Crossflow · 已连接 {connectedSummary}",
+            "paused" => $"Crossflow · 已暂停（{connectedShort}）",
             "searching" => "Crossflow · 正在发现设备",
             _ => "Crossflow"
         };
@@ -2006,12 +2049,12 @@ internal sealed class MainWindow : Window
         }
         string primaryMenuStatus = snap.State switch
         {
-            "sharing" => $"已连接：{peerTag}{channelSuffix}",
-            "paused" => $"已暂停：{peerTag}",
+            "sharing" => $"已连接：{connectedSummary}",
+            "paused" => $"已暂停：{connectedShort}",
             _ => $"状态：{titleText}"
         };
         string? focusMenuLine = snap.State == "sharing" && snap.FocusDeviceId is not null
-            ? $"当前焦点：{(isRemoteFocus ? peerTag : "这台电脑")}{(snap.ScreenLocked ? "（已锁定）" : "")}"
+            ? $"当前焦点：{focusedLabel}{(snap.ScreenLocked ? "（已锁定）" : "")}"
             : null;
         if (snap.Transfer is { State: "active" } activeMenuXfer)
         {
@@ -2023,21 +2066,6 @@ internal sealed class MainWindow : Window
         }
 
         NotifyTransferCompletionIfNeeded(snap.Transfer);
-
-        var activePeers = snap.Peers.Where(p => p.Connected).ToList();
-        if (activePeers.Count == 0 && snap.PeerDeviceId is not null && snap.State is "sharing" or "paused")
-        {
-            activePeers.Add(new PeerInfo(
-                snap.PeerDeviceId,
-                snap.PeerName ?? "远端设备",
-                "peer",
-                true,
-                isRemoteFocus,
-                1,
-                snap.PeerAddress,
-                snap.ActiveChannelLabel,
-                "auto"));
-        }
 
         trayIcon?.UpdateState(
             trayVisual,
@@ -2157,13 +2185,21 @@ internal sealed class MainWindow : Window
             _ => theme.Brush("text_secondary")
         };
 
+        var connectedPeers = GetConnectedPeers(snap);
         string focus = FocusDescription(snap);
-        string routeInfo = snap.ActiveChannelLabel is { Length: > 0 } ch
-            ? $"{ch} · {snap.PeerAddress}"
-            : snap.PeerAddress ?? "";
+        string connectedDetail = connectedPeers.Count > 1
+            ? $"已连接 {FormatConnectedPeersSummary(connectedPeers, snap, includeChannelForSingle: false)}"
+            : connectedPeers.Count == 1
+                ? (connectedPeers[0].ActiveChannelLabel is { Length: > 0 } ch
+                    ? $"已连接 {connectedPeers[0].Name}（{ch} · {connectedPeers[0].Address}）"
+                    : $"已连接 {connectedPeers[0].Name}" + (connectedPeers[0].Address is { Length: > 0 } a ? $"（{a}）" : ""))
+                : $"已连接 {snap.PeerName ?? "远端设备"}";
+        string sharingDetail = focus.Length > 0
+            ? (connectedPeers.Count > 1 ? $"{focus}\n{connectedDetail}" : focus)
+            : connectedDetail;
         statusDetail.Text = snap.Error is not null ? snap.Error
-            : snap.State == "sharing" ? (focus.Length > 0 ? focus : $"已连接 {snap.PeerName ?? "远端设备"}（{routeInfo}）")
-            : snap.State == "paused" ? $"已连接 {snap.PeerName ?? "远端设备"} · 点击恢复共享"
+            : snap.State == "sharing" ? sharingDetail
+            : snap.State == "paused" ? $"已连接 {FormatConnectedPeersSummary(connectedPeers, snap, includeChannelForSingle: false)} · 点击恢复共享"
             : snap.State == "searching" ? "正在自动搜索附近设备…"
             : "正在初始化…";
 
@@ -2866,12 +2902,14 @@ internal sealed class MainWindow : Window
 
     private void ClearNotice() => notice.IsOpen = false;
 
-    private global::Windows.UI.Color DeviceColor(int index) => (index % 4) switch
+    private global::Windows.UI.Color DeviceColor(int index) => (index % 6) switch
     {
         0 => theme.Brush("accent").Color,                                   // Local: Cobalt Blue
         1 => theme.Brush("device_secondary").Color,                         // Peer 1: Emerald Teal
         2 => global::Windows.UI.Color.FromArgb(255, 124, 58, 237),          // Peer 2: Indigo Violet
-        _ => global::Windows.UI.Color.FromArgb(255, 217, 119, 6),           // Peer 3: Warm Amber
+        3 => global::Windows.UI.Color.FromArgb(255, 217, 119, 6),           // Peer 3: Warm Amber
+        4 => global::Windows.UI.Color.FromArgb(255, 219, 39, 119),          // Peer 4: Rose
+        _ => global::Windows.UI.Color.FromArgb(255, 8, 145, 178),           // Peer 5: Cyan
     };
 
     private void RefreshScreenList()
@@ -3054,32 +3092,49 @@ internal sealed class MainWindow : Window
         foreach (var screen in layout.Screens)
         {
             int globalNum = ScreenNumber(screen.Id);
-            bool smallTile = screen.Height * scale <= 96;
-            double padding = smallTile ? 6 : 12;
-            double textWidth = Math.Max(1, screen.Width * scale - padding * 2 - 4);
-            string baseTitle = deviceCounts.GetValueOrDefault(screen.DeviceId, 1) > 1
+            double tileW = screen.Width * scale;
+            double tileH = screen.Height * scale;
+            bool smallTile = tileH <= 96 || tileW <= 140;
+            bool tinyTile = tileH <= 64 || tileW <= 96;
+            double padding = tinyTile ? 4 : smallTile ? 6 : 12;
+            double badgeHeight = smallTile ? 20 : 24;
+            double topClearance = globalNum > 0 && tileH < 128 ? badgeHeight + (smallTile ? 6 : 10) : padding;
+            double textWidth = Math.Max(1, tileW - padding * 2 - 4);
+            string displayTitle = deviceCounts.GetValueOrDefault(screen.DeviceId, 1) > 1
                 ? ScreenName(screen.Id)
                 : DeviceName(screen.DeviceId);
-            string displayTitle = globalNum > 0 ? $"#{globalNum}  {baseTitle}" : baseTitle;
-            var label = new StackPanel { Spacing = smallTile ? 3 : 5, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
+            var label = new StackPanel
+            {
+                Spacing = smallTile ? 2 : 4,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false
+            };
             var screenLabel = Text(displayTitle, "section");
-            screenLabel.FontSize = smallTile ? 13 : 15;
+            screenLabel.FontSize = tinyTile ? 11 : smallTile ? 12.5 : 15;
             screenLabel.MaxWidth = textWidth;
+            screenLabel.TextAlignment = TextAlignment.Center;
             screenLabel.TextTrimming = TextTrimming.CharacterEllipsis;
             screenLabel.TextWrapping = TextWrapping.NoWrap;
-            var deviceLabel = Text(DeviceName(screen.DeviceId), "caption", true);
-            deviceLabel.FontSize = smallTile ? 10 : 12;
-            deviceLabel.MaxWidth = textWidth;
-            deviceLabel.TextTrimming = TextTrimming.CharacterEllipsis;
-            deviceLabel.TextWrapping = TextWrapping.NoWrap;
-            var resLabel = Text($"{screen.Width:g} × {screen.Height:g}", "caption", true);
-            resLabel.FontSize = smallTile ? 10 : 11;
-            resLabel.MaxWidth = textWidth;
-            resLabel.TextWrapping = TextWrapping.NoWrap;
             label.Children.Add(screenLabel);
-            if (deviceCounts.GetValueOrDefault(screen.DeviceId, 1) > 1)
+            if (!tinyTile && deviceCounts.GetValueOrDefault(screen.DeviceId, 1) > 1)
+            {
+                var deviceLabel = Text(DeviceName(screen.DeviceId), "caption", true);
+                deviceLabel.FontSize = smallTile ? 10 : 12;
+                deviceLabel.MaxWidth = textWidth;
+                deviceLabel.TextAlignment = TextAlignment.Center;
+                deviceLabel.TextTrimming = TextTrimming.CharacterEllipsis;
+                deviceLabel.TextWrapping = TextWrapping.NoWrap;
                 label.Children.Add(deviceLabel);
-            label.Children.Add(resLabel);
+            }
+            if (!tinyTile)
+            {
+                var resLabel = Text($"{screen.Width:g} × {screen.Height:g}", "caption", true);
+                resLabel.FontSize = smallTile ? 10 : 11;
+                resLabel.MaxWidth = textWidth;
+                resLabel.TextAlignment = TextAlignment.Center;
+                resLabel.TextWrapping = TextWrapping.NoWrap;
+                label.Children.Add(resLabel);
+            }
 
             bool isFocused = focusId == screen.Id;
             var color = DeviceColor(deviceIds.IndexOf(screen.DeviceId));
@@ -3089,7 +3144,7 @@ internal sealed class MainWindow : Window
                 Content = label,
                 IsTabStop = true,
                 UseSystemFocusVisuals = true,
-                Padding = new Thickness(padding),
+                Padding = new Thickness(padding, topClearance, padding, padding),
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 VerticalAlignment = VerticalAlignment.Stretch,
                 HorizontalContentAlignment = HorizontalAlignment.Center,
@@ -3105,7 +3160,6 @@ internal sealed class MainWindow : Window
             tileContent.Children.Add(button);
             if (globalNum > 0)
             {
-                double badgeHeight = smallTile ? 20 : 26;
                 var badge = new Border
                 {
                     MinWidth = badgeHeight,
@@ -3122,7 +3176,7 @@ internal sealed class MainWindow : Window
                     Child = new TextBlock
                     {
                         Text = $"#{globalNum}",
-                        FontSize = smallTile ? 11 : 13,
+                        FontSize = smallTile ? 11 : 12.5,
                         FontWeight = Microsoft.UI.Text.FontWeights.Bold,
                         Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
                         HorizontalAlignment = HorizontalAlignment.Center,
@@ -3200,17 +3254,82 @@ internal sealed class MainWindow : Window
     {
         if (!dragCapture.Matches(e.Pointer.PointerId) || dragOriginal is not { } original || dragVisual is null) return;
         var point = e.GetCurrentPoint(canvas).Position;
-        double x = original.X + (point.X - dragStart.X) / scale;
-        double y = original.Y + (point.Y - dragStart.Y) / scale;
-        if (!double.IsFinite(x) || !double.IsFinite(y)) return;
-        double snap = 24 / scale;
-        foreach (var other in layout.Screens.Where(s => s.Id != original.Id))
+        double rawX = original.X + (point.X - dragStart.X) / scale;
+        double rawY = original.Y + (point.Y - dragStart.Y) / scale;
+        if (!double.IsFinite(rawX) || !double.IsFinite(rawY)) return;
+
+        // Smooth arbitrary-pixel movement by default; hold Alt to disable all magnetic snapping.
+        // Only snap to the SINGLE nearest edge of an actually adjacent screen so distant
+        // monitors in a 3+ device layout never create coarse "grid-like" jumps.
+        bool disableSnap = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu)
+            & global::Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
+
+        double x = rawX;
+        double y = rawY;
+        if (!disableSnap)
         {
-            foreach (double edge in new[] { other.X - original.Width, other.X, other.X + other.Width, other.X + other.Width - original.Width })
-                if (Math.Abs(x - edge) < snap) { x = edge; break; }
-            foreach (double edge in new[] { other.Y - original.Height, other.Y, other.Y + other.Height, other.Y + other.Height - original.Height })
-                if (Math.Abs(y - edge) < snap) { y = edge; break; }
+            double contactSnap = 10.0 / scale;
+            double alignSnap = 6.0 / scale;
+            double nearBand = 14.0 / scale;
+
+            double bestX = rawX;
+            double bestXDist = double.PositiveInfinity;
+            double bestY = rawY;
+            double bestYDist = double.PositiveInfinity;
+
+            foreach (var other in layout.Screens.Where(s => s.Id != original.Id))
+            {
+                bool yAdjacent = rawY < other.Y + other.Height + nearBand && rawY + original.Height > other.Y - nearBand;
+                bool xAdjacent = rawX < other.X + other.Width + nearBand && rawX + original.Width > other.X - nearBand;
+
+                if (yAdjacent)
+                {
+                    foreach (double edge in new[] { other.X - original.Width, other.X + other.Width })
+                    {
+                        double d = Math.Abs(rawX - edge);
+                        if (d < contactSnap && d < bestXDist) { bestXDist = d; bestX = edge; }
+                    }
+                }
+                if (xAdjacent)
+                {
+                    foreach (double edge in new[] { other.Y - original.Height, other.Y + other.Height })
+                    {
+                        double d = Math.Abs(rawY - edge);
+                        if (d < contactSnap && d < bestYDist) { bestYDist = d; bestY = edge; }
+                    }
+                }
+            }
+
+            // Secondary gentle flush-alignment snap ONLY when already touching/near a neighbor on the perpendicular axis
+            foreach (var other in layout.Screens.Where(s => s.Id != original.Id))
+            {
+                bool touchingHoriz = Math.Abs(bestX + original.Width - other.X) <= nearBand
+                    || Math.Abs(bestX - (other.X + other.Width)) <= nearBand;
+                bool touchingVert = Math.Abs(bestY + original.Height - other.Y) <= nearBand
+                    || Math.Abs(bestY - (other.Y + other.Height)) <= nearBand;
+
+                if (touchingVert)
+                {
+                    foreach (double edge in new[] { other.X, other.X + other.Width - original.Width })
+                    {
+                        double d = Math.Abs(rawX - edge);
+                        if (d < alignSnap && d < bestXDist) { bestXDist = d; bestX = edge; }
+                    }
+                }
+                if (touchingHoriz)
+                {
+                    foreach (double edge in new[] { other.Y, other.Y + other.Height - original.Height })
+                    {
+                        double d = Math.Abs(rawY - edge);
+                        if (d < alignSnap && d < bestYDist) { bestYDist = d; bestY = edge; }
+                    }
+                }
+            }
+
+            x = bestX;
+            y = bestY;
         }
+
         dragPreview = original with { X = Math.Round(x), Y = Math.Round(y) };
         Canvas.SetLeft(dragVisual, dragPreview.X * scale + offsetX);
         Canvas.SetTop(dragVisual, dragPreview.Y * scale + offsetY);

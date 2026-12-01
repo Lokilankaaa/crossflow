@@ -1549,6 +1549,7 @@ pub fn run(
             let mut in_flight_dials: HashSet<String> = HashSet::new();
             let mut dial_backoff: HashMap<String, Instant> = HashMap::new();
             let mut upgrade_backoff: HashMap<String, Instant> = HashMap::new();
+            let mut hs_fail_log_cooldown: HashMap<String, Instant> = HashMap::new();
             let mut active_peers: BTreeMap<String, ActiveMeshPeer> = BTreeMap::new();
             let mut native_io: Option<MeshNativeIo> = None;
             let mut last_native_io_attempt = Instant::now() - Duration::from_secs(2);
@@ -2256,10 +2257,20 @@ pub fn run(
                                 }
                             }
                             if !is_upgrade {
-                                log.write(
-                                    "mesh_handshake_failed",
-                                    serde_json::json!({"auth": is_auth_mismatch, "reason": message}),
-                                );
+                                let now_log = Instant::now();
+                                let should_log = hs_fail_log_cooldown
+                                    .get(&message)
+                                    .is_none_or(|last| last.elapsed() >= Duration::from_secs(30));
+                                if should_log {
+                                    if hs_fail_log_cooldown.len() > 64 {
+                                        hs_fail_log_cooldown.clear();
+                                    }
+                                    hs_fail_log_cooldown.insert(message.clone(), now_log);
+                                    log.write(
+                                        "mesh_handshake_failed",
+                                        serde_json::json!({"auth": is_auth_mismatch, "reason": message}),
+                                    );
+                                }
                             }
                             if is_auth_mismatch {
                                 last_auth_error =
@@ -3405,10 +3416,12 @@ pub fn run(
                     )
                 });
                 let sig = format!(
-                    "{state_str}|{sharing_now}|{:?}|{:?}|{screen_locked}|{service_mode_installed}|{service_mode_active}|{}|{}|{}|{:?}|{:?}",
+                    "{state_str}|{sharing_now}|{:?}|{:?}|{screen_locked}|{service_mode_installed}|{service_mode_active}|{}|{}|{}|{}|{}|{:?}|{:?}",
                     focus_dev,
                     focus_scr,
+                    active_peers.len(),
                     peers_list.len(),
+                    layout_book.active_screens().len(),
                     config.manual_peers.len(),
                     layout_book.revision(),
                     last_auth_error,
@@ -3420,6 +3433,10 @@ pub fn run(
                     last_status_sig = sig;
                     last_status_emit = Instant::now();
                     let first_peer = active_peers.values().next();
+                    let focused_or_first_peer = focus_dev
+                        .as_deref()
+                        .and_then(|id| active_peers.get(id))
+                        .or(first_peer);
                     let shared_layout = first_peer.and_then(|fp| {
                         layout_book.to_shared_layout(&local_device_id, &fp.device_id)
                     });
@@ -3449,7 +3466,7 @@ pub fn run(
                             hotkeys: config.hotkeys.clone(),
                             selected_channel: config.channel.clone(),
                             direct_peer: config.direct_peer.clone(),
-                            active_channel_label: first_peer
+                            active_channel_label: focused_or_first_peer
                                 .and_then(|p| p.active_channel_label.clone()),
                             network_channels: channel_infos(&local_channels),
                             manual_peers: config.manual_peers.clone(),
@@ -3457,9 +3474,9 @@ pub fn run(
                             route_enabled: sharing_now,
                             focus_device_id: focus_dev,
                             focus_screen_id: focus_scr,
-                            peer_device_id: first_peer.map(|p| p.device_id.clone()),
-                            peer_name: first_peer.map(|p| p.name.clone()),
-                            peer_address: first_peer.map(|p| p.peer_addr.to_string()),
+                            peer_device_id: focused_or_first_peer.map(|p| p.device_id.clone()),
+                            peer_name: focused_or_first_peer.map(|p| p.name.clone()),
+                            peer_address: focused_or_first_peer.map(|p| p.peer_addr.to_string()),
                             listen_endpoint: listen_endpoint.clone(),
                             local_displays: local_displays.clone(),
                             discovered_peers: discovered_compat,

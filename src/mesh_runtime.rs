@@ -632,12 +632,13 @@ impl MeshLayoutBook {
                 candidate_bindings.clear();
                 let min_x = displays.iter().map(|d| d.x).fold(f64::INFINITY, f64::min);
                 let min_y = displays.iter().map(|d| d.y).fold(f64::INFINITY, f64::min);
-                let anchor_x = placed
+                let rightmost = placed
                     .iter()
-                    .map(|s| s.x + s.width)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let base_x = if anchor_x.is_finite() { anchor_x } else { 0.0 };
-                let base_y = 0.0;
+                    .max_by(|a, b| (a.x + a.width).total_cmp(&(b.x + b.width)));
+                let (base_x, base_y) = match rightmost {
+                    Some(anchor) => (anchor.x + anchor.width, anchor.y),
+                    None => (0.0, 0.0),
+                };
                 for d in displays {
                     let sid = canonical_screen_id(dev_id, d.wire_id);
                     let sx = base_x + (d.x - min_x);
@@ -664,18 +665,22 @@ impl MeshLayoutBook {
                 }
             }
 
-            for s in &candidate_screens {
-                self.saved_positions
-                    .insert(pos_key(&s.device_id, &s.native_id), (s.x, s.y));
+            if !all_saved {
+                for s in &candidate_screens {
+                    self.saved_positions
+                        .entry(pos_key(&s.device_id, &s.native_id))
+                        .or_insert((s.x, s.y));
+                }
             }
             placed.extend(candidate_screens);
             bindings.extend(candidate_bindings);
         }
 
-        // If a display rotated or changed resolution (e.g. 1920x1080 -> 1080x1920),
-        // saved positions may remain non-overlapping yet leave a dead gap between
-        // devices so the cursor can no longer cross. Detect disconnected islands
-        // and re-snap them cleanly edge-to-edge while preserving valid cycles.
+        // If an intermediate bridge device in a 3+ device chain is temporarily offline
+        // (e.g. A — B — C while B reconnects), or a display rotated/resized leaving a
+        // dead gap, compute a temporary edge-to-edge placement for the active screens
+        // WITHOUT overwriting `saved_positions`. As soon as the bridge device returns,
+        // the user's saved multi-device layout restores automatically!
         if !all_screens_connected(&placed) {
             let mut resnapped: Vec<SharedScreen> = Vec::with_capacity(placed.len());
             let mut resnapped_bindings: Vec<Binding> = Vec::with_capacity(bindings.len());
@@ -695,8 +700,6 @@ impl MeshLayoutBook {
                     let sid = canonical_screen_id(dev_id, d.wire_id);
                     let sx = base_x + (d.x - min_x);
                     let sy = base_y + (d.y - min_y);
-                    self.saved_positions
-                        .insert(pos_key(dev_id, &d.native_id), (sx, sy));
                     resnapped.push(SharedScreen {
                         id: sid.clone(),
                         device_id: (*dev_id).to_string(),
@@ -765,8 +768,9 @@ impl MeshLayoutBook {
         self.rebuild(local_device_id, local_displays, remote_peers)
     }
 
-    /// Merge a remote peer's Lamport-versioned layout update if `remote_revision > self.revision`
-    /// (or if `remote_revision == self.revision` and we haven't applied a user edit yet).
+    /// Merge a remote peer's Lamport-versioned layout update if `remote_revision > self.revision`,
+    /// or fill in previously-unknown screen positions when `remote_revision == self.revision`
+    /// so a newly joined 3rd peer converges without a revision storm.
     pub fn merge_remote_layout(
         &mut self,
         remote_revision: u64,
@@ -775,11 +779,29 @@ impl MeshLayoutBook {
         local_displays: &[Display],
         remote_peers: &BTreeMap<String, Vec<Display>>,
     ) -> Result<Option<RuntimeLayout>> {
-        if remote_revision <= self.revision || remote_screens.is_empty() {
+        if remote_revision < self.revision || remote_screens.is_empty() {
             return Ok(None);
         }
         if validate_mesh_screens(remote_screens).is_err() {
             return Ok(None);
+        }
+        if remote_revision == self.revision {
+            let mut learned = false;
+            for s in remote_screens {
+                let key = pos_key(&s.device_id, &s.native_id);
+                if !self.saved_positions.contains_key(&key) {
+                    self.saved_positions.insert(key, (s.x, s.y));
+                    learned = true;
+                }
+            }
+            if !learned {
+                return Ok(None);
+            }
+            return Ok(Some(self.rebuild(
+                local_device_id,
+                local_displays,
+                remote_peers,
+            )?));
         }
         for s in remote_screens {
             self.saved_positions
@@ -1264,5 +1286,75 @@ mod tests {
             }
             other => panic!("expected DisplaysUpdate, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn three_device_chain_preserves_saved_layout_across_middle_peer_disconnect_and_reconnect() {
+        let win1 = "a".repeat(64);
+        let mac = "b".repeat(64);
+        let win2 = "c".repeat(64);
+
+        let d_win1 = vec![disp("WIN1-1", 1, 0., 0., 3840., 2160.)];
+        let d_mac = vec![disp("MAC-1", 2, 0., 0., 1470., 956.)];
+        let d_win2 = vec![disp("WIN2-1", 3, 0., 0., 1920., 1080.)];
+
+        let mut all_remotes = BTreeMap::new();
+        all_remotes.insert(mac.clone(), d_mac.clone());
+        all_remotes.insert(win2.clone(), d_win2.clone());
+
+        let mut book = MeshLayoutBook {
+            revision: 1,
+            saved_positions: HashMap::new(),
+            active_screens: Vec::new(),
+        };
+        // Vertical 3-device chain: Win1 (y=0..2160) -> Mac (y=2160..3116) -> Win2 (y=3116..4196)
+        let chain = vec![
+            SharedScreen {
+                id: canonical_screen_id(&win1, 1),
+                device_id: win1.clone(),
+                native_id: "WIN1-1".into(),
+                x: 0.,
+                y: 0.,
+                width: 3840.,
+                height: 2160.,
+            },
+            SharedScreen {
+                id: canonical_screen_id(&mac, 2),
+                device_id: mac.clone(),
+                native_id: "MAC-1".into(),
+                x: 1000.,
+                y: 2160.,
+                width: 1470.,
+                height: 956.,
+            },
+            SharedScreen {
+                id: canonical_screen_id(&win2, 3),
+                device_id: win2.clone(),
+                native_id: "WIN2-1".into(),
+                x: 800.,
+                y: 3116.,
+                width: 1920.,
+                height: 1080.,
+            },
+        ];
+        book.apply_user_layout(&chain, &win1, &d_win1, &all_remotes)
+            .unwrap();
+
+        // Middle bridge device (Mac) temporarily drops -> Win1 + Win2 temporarily snap edge-to-edge
+        let mut without_mac = BTreeMap::new();
+        without_mac.insert(win2.clone(), d_win2.clone());
+        book.rebuild(&win1, &d_win1, &without_mac).unwrap();
+        assert!(all_screens_connected(book.active_screens()));
+
+        // Mac reconnects -> exact 3-device vertical chain MUST restore automatically!
+        book.rebuild(&win1, &d_win1, &all_remotes).unwrap();
+        let by_native: HashMap<&str, (f64, f64)> = book
+            .active_screens()
+            .iter()
+            .map(|s| (s.native_id.as_str(), (s.x, s.y)))
+            .collect();
+        assert_eq!(by_native["WIN1-1"], (0., 0.));
+        assert_eq!(by_native["MAC-1"], (1000., 2160.));
+        assert_eq!(by_native["WIN2-1"], (800., 3116.));
     }
 }
