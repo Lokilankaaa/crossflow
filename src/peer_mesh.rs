@@ -715,16 +715,41 @@ fn channel_infos(local: &[LocalChannel]) -> Vec<NetworkChannelInfo> {
     list
 }
 
-fn same_subnet(a: Ipv4Addr, b: Ipv4Addr, mask: Ipv4Addr) -> bool {
-    let m = u32::from(mask);
-    (u32::from(a) & m) == (u32::from(b) & m)
+fn effective_channel_mask(ch: &LocalChannel) -> u32 {
+    let raw = u32::from(ch.netmask);
+    // Point-to-point direct Ethernet (`192.168.50.x`) is sometimes configured with a
+    // wide `/16` (`255.255.0.0`) mask on macOS; narrow it to at least `/24` so it
+    // never swallows unrelated `192.168.1.x` Wi-Fi or `192.168.194.x` ZeroTier subnets.
+    if is_direct_ethernet_ipv4(ch.ip) {
+        raw | 0xffff_ff00
+    } else {
+        raw
+    }
+}
+
+fn same_subnet_mask(a: Ipv4Addr, b: Ipv4Addr, mask: u32) -> bool {
+    (u32::from(a) & mask) == (u32::from(b) & mask)
+}
+
+/// Longest-prefix subnet match (ties broken by lower channel priority): ensures a `/24`
+/// interface (`192.168.1.188/24`) always beats an overlapping `/16` interface when
+/// classifying or prioritizing peer addresses, preventing Wi-Fi ↔ Direct Ethernet loops.
+fn matching_local_channel(v4: Ipv4Addr, local: &[LocalChannel]) -> Option<&LocalChannel> {
+    local
+        .iter()
+        .filter(|c| same_subnet_mask(v4, c.ip, effective_channel_mask(c)))
+        .max_by(|a, b| {
+            let ma = effective_channel_mask(a).count_ones();
+            let mb = effective_channel_mask(b).count_ones();
+            ma.cmp(&mb).then_with(|| b.priority.cmp(&a.priority))
+        })
 }
 
 fn classify_active_channel(peer_addr: SocketAddr, local: &[LocalChannel]) -> Option<String> {
     let IpAddr::V4(v4) = peer_addr.ip() else {
         return Some("IPv6".into());
     };
-    if let Some(ch) = local.iter().find(|c| same_subnet(v4, c.ip, c.netmask)) {
+    if let Some(ch) = matching_local_channel(v4, local) {
         let short = ch.label.split(" · ").next().unwrap_or(&ch.label);
         return Some(short.to_string());
     }
@@ -735,7 +760,7 @@ fn classify_active_channel(peer_addr: SocketAddr, local: &[LocalChannel]) -> Opt
 fn addr_channel_priority(addr: SocketAddr, local: &[LocalChannel]) -> u8 {
     match addr.ip() {
         IpAddr::V4(v4) => {
-            if let Some(ch) = local.iter().find(|c| same_subnet(v4, c.ip, c.netmask)) {
+            if let Some(ch) = matching_local_channel(v4, local) {
                 ch.priority
             } else if is_direct_ethernet_ipv4(v4) {
                 0
@@ -792,7 +817,7 @@ fn ranked_addresses(
                     return false;
                 }
                 if let Some(ch) = pinned {
-                    same_subnet(v4, ch.ip, ch.netmask)
+                    same_subnet_mask(v4, ch.ip, effective_channel_mask(ch))
                 } else {
                     !v4.is_link_local()
                 }
@@ -3626,6 +3651,68 @@ mod tests {
             ranked_addresses(&[zt, wifi, wired], "192.168.50.1", &local),
             vec![wired]
         );
+    }
+
+    #[test]
+    fn wide_direct_ethernet_slash16_never_swallows_wifi_or_zerotier_subnets() {
+        // Real macOS case: en6 192.168.50.2/16 (255.255.0.0) alongside en0 192.168.1.188/24
+        let mac_channels = vec![
+            LocalChannel {
+                id: "192.168.50.2".into(),
+                label: "有线直连 · 192.168.50.2".into(),
+                kind: "wired",
+                priority: 0,
+                ip: Ipv4Addr::new(192, 168, 50, 2),
+                netmask: Ipv4Addr::new(255, 255, 0, 0),
+                interface_name: "en6".into(),
+            },
+            LocalChannel {
+                id: "192.168.1.188".into(),
+                label: "Wi-Fi · 192.168.1.188".into(),
+                kind: "wifi",
+                priority: 2,
+                ip: Ipv4Addr::new(192, 168, 1, 188),
+                netmask: Ipv4Addr::new(255, 255, 255, 0),
+                interface_name: "en0".into(),
+            },
+            LocalChannel {
+                id: "192.168.194.59".into(),
+                label: "ZeroTier 虚拟局域网 · 192.168.194.59".into(),
+                kind: "zerotier",
+                priority: 3,
+                ip: Ipv4Addr::new(192, 168, 194, 59),
+                netmask: Ipv4Addr::new(255, 255, 255, 0),
+                interface_name: "feth1456".into(),
+            },
+        ];
+        let win_wifi = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 164), 24800));
+        let win_wired = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 50, 1), 24800));
+        let win_zt = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 194, 10), 24800));
+
+        assert_eq!(addr_channel_priority(win_wired, &mac_channels), 0);
+        assert_eq!(addr_channel_priority(win_wifi, &mac_channels), 2);
+        assert_eq!(addr_channel_priority(win_zt, &mac_channels), 3);
+        assert_eq!(
+            classify_active_channel(win_wifi, &mac_channels).as_deref(),
+            Some("Wi-Fi")
+        );
+        assert_eq!(
+            ranked_addresses(&[win_wifi, win_zt, win_wired], "auto", &mac_channels),
+            vec![win_wired, win_wifi, win_zt]
+        );
+        assert_eq!(
+            ranked_addresses(&[win_wifi, win_zt, win_wired], "192.168.50.2", &mac_channels),
+            vec![win_wired]
+        );
+        // Accepting an inbound Direct Ethernet upgrade over an existing Wi-Fi link must succeed
+        assert!(should_replace_peer_connection(
+            win_wifi,
+            true,
+            win_wired,
+            false,
+            true,
+            &mac_channels
+        ));
     }
 
     #[test]
