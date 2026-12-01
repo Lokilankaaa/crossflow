@@ -1158,15 +1158,16 @@ struct WorkspaceView: View {
                 ForEach(Array(deviceOrder.enumerated()), id: \.element) { idx, devID in
                     let group = layout.screens.filter { $0.deviceID == devID }
                     let isLocal = devID == peer.localDeviceID
-                    let peerMatch = peer.peers.first { $0.id == devID }
-                    let devLabel = isLocal ? "\(peer.localName) (本机)" : (peerMatch?.name ?? peer.peerName ?? "远端设备")
+                    let devLabel = peer.deviceDisplayName(for: devID)
                     let color: Color = {
                         if isLocal { return Theme.accent }
-                        switch idx % 4 {
+                        switch idx % 6 {
                         case 0: return Theme.accent
                         case 1: return Color(red: 13/255, green: 148/255, blue: 136/255)
                         case 2: return Color(red: 124/255, green: 58/255, blue: 237/255)
-                        default: return Color(red: 217/255, green: 119/255, blue: 6/255)
+                        case 3: return Color(red: 217/255, green: 119/255, blue: 6/255)
+                        case 4: return Color(red: 219/255, green: 39/255, blue: 119/255)
+                        default: return Color(red: 8/255, green: 145/255, blue: 178/255)
                         }
                     }()
                     Text("\(devLabel) · \(group.count) 屏")
@@ -1238,7 +1239,7 @@ struct WorkspaceView: View {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("屏幕排列").font(.system(size: Theme.titleSize, weight: .semibold))
-                    Text("拖动任意屏幕贴合相邻边缘，松手后自动同步到双方设备。")
+                    Text("拖动任意屏幕自由摆放或贴合边缘，松手后自动同步到全部设备（按住 Option 关闭磁吸）。")
                         .font(.system(size: Theme.captionSize))
                         .foregroundStyle(Theme.secondary)
                 }
@@ -1273,7 +1274,7 @@ struct WorkspaceView: View {
             if peer.state == "startup_rejected" {
                 permissionCard
             } else if let layout = peer.sharedLayout {
-                let nameMap = Dictionary(uniqueKeysWithValues: peer.peers.map { ($0.id, $0.name) })
+                let nameMap = Dictionary(peer.peers.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
                 SessionLayoutView(
                     layout: layout,
                     focusScreenID: peer.focusScreenID,
@@ -1298,9 +1299,14 @@ struct WorkspaceView: View {
 
             HStack {
                 let connText: String = {
-                    guard let name = peer.peerName else { return "正在自动发现附近设备…" }
-                    let route = [peer.activeChannelLabel, peer.peerAddress].compactMap { $0 }.joined(separator: " · ")
-                    return route.isEmpty ? "已连接：\(name)" : "已连接：\(name) (\(route))"
+                    let active = peer.connectedPeers
+                    if active.isEmpty { return "正在自动发现附近设备…" }
+                    if active.count > 1 {
+                        return "已连接：\(peer.connectedPeersSummary(includeChannelForSingle: false))"
+                    }
+                    let only = active[0]
+                    let route = [only.activeChannelLabel, only.address].compactMap { $0 }.joined(separator: " · ")
+                    return route.isEmpty ? "已连接：\(only.name)" : "已连接：\(only.name) (\(route))"
                 }()
                 Text(connText)
                 Spacer()

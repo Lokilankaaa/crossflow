@@ -247,13 +247,33 @@ impl RoutedInput {
     /// or the user drags a screen) without restarting native input capture.
     pub fn update_runtime(&mut self, next: RuntimeLayout) -> anyhow::Result<()> {
         next.validate()?;
-        let still_valid_focus = self
-            .focus
-            .as_ref()
-            .and_then(|f| next.screen(&f.screen_id).ok())
-            .is_some();
+        let remapped_focus = self.focus.as_ref().and_then(|f| {
+            let new_screen = next.screen(&f.screen_id).ok()?;
+            let new_point = if let Ok(old_screen) = self.config.screen(&f.screen_id) {
+                let rel_x = ((f.point.x - old_screen.x) / old_screen.width).clamp(0.0, 1.0);
+                let rel_y = ((f.point.y - old_screen.y) / old_screen.height).clamp(0.0, 1.0);
+                Point {
+                    x: (new_screen.x + rel_x * new_screen.width)
+                        .clamp(new_screen.x, new_screen.right()),
+                    y: (new_screen.y + rel_y * new_screen.height)
+                        .clamp(new_screen.y, new_screen.bottom()),
+                }
+            } else {
+                Point {
+                    x: f.point.x.clamp(new_screen.x, new_screen.right()),
+                    y: f.point.y.clamp(new_screen.y, new_screen.bottom()),
+                }
+            };
+            Some(Focus {
+                screen_id: f.screen_id.clone(),
+                point: new_point,
+            })
+        });
+        let had_focus = self.focus.is_some();
         self.config = next;
-        if !still_valid_focus && self.focus.is_some() {
+        if let Some(updated) = remapped_focus {
+            self.focus = Some(updated);
+        } else if had_focus {
             self.remote_gate.store(false, Ordering::Release);
             let mut q = self.input.lock().unwrap_or_else(|e| e.into_inner());
             q.pause();
@@ -809,5 +829,35 @@ mod tests {
 
         // Large scroll clamps safely within protocol/sink bounds
         assert_eq!(r.transform_scroll(0, -30_000), (0, 30_000));
+    }
+    #[test]
+    fn update_runtime_remaps_active_focus_when_screen_moves() {
+        let mut r = routed();
+        // Move focus onto remote screen "m" at (150, 50) -> center (rel 0.5, 0.5)
+        assert!(r.quick_jump_to_device("peer", 1).unwrap().is_none());
+        assert_eq!(r.focus.as_ref().unwrap().point, Point { x: 150., y: 50. });
+
+        // Drag remote screen "m" from (100, 0) to below local at (0, 100)
+        let mut moved = r.config.clone();
+        let moved_screens: Vec<crate::arrangement::Screen> = moved
+            .layout
+            .screens()
+            .iter()
+            .map(|s| {
+                let mut copy = s.clone();
+                if copy.id == "m" {
+                    copy.x = 0.0;
+                    copy.y = 100.0;
+                }
+                copy
+            })
+            .collect();
+        moved.layout = crate::arrangement::Layout::new(moved_screens).unwrap();
+        r.update_runtime(moved).unwrap();
+
+        // Focus must remap cleanly to the new center (50, 150) and never fail on next movement
+        assert_eq!(r.focus.as_ref().unwrap().point, Point { x: 50., y: 150. });
+        assert!(r.movement(Point { x: 50., y: 50. }, 10., 5., 2).unwrap().is_none());
+        assert_eq!(r.focus.as_ref().unwrap().point, Point { x: 60., y: 155. });
     }
 }

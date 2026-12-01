@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Interactive multi-display layout canvas with edge snapping and live focus highlight.
@@ -67,22 +68,31 @@ struct SessionLayoutView: View {
                         let devIdx = deviceOrder.firstIndex(of: screen.deviceID) ?? 0
                         let accentColor: Color = {
                             if local { return Theme.accent }
-                            switch devIdx % 4 {
+                            switch devIdx % 6 {
                             case 0: return Theme.accent
                             case 1: return Color(red: 13/255, green: 148/255, blue: 136/255)
                             case 2: return Color(red: 124/255, green: 58/255, blue: 237/255)
-                            default: return Color(red: 217/255, green: 119/255, blue: 6/255)
+                            case 3: return Color(red: 217/255, green: 119/255, blue: 6/255)
+                            case 4: return Color(red: 219/255, green: 39/255, blue: 119/255)
+                            default: return Color(red: 8/255, green: 145/255, blue: 178/255)
                             }
                         }()
-                        let displayName = local ? localName : (deviceNames[screen.deviceID] ?? sourceName)
+                        let displayName: String = {
+                            if local { return localName }
+                            if let exact = deviceNames[screen.deviceID] { return exact }
+                            if let pref = deviceNames.first(where: { screen.deviceID.hasPrefix($0.key) || $0.key.hasPrefix(screen.deviceID) })?.value {
+                                return pref
+                            }
+                            return sourceName
+                        }()
                         let deviceScreenCount = screens.filter { $0.deviceID == screen.deviceID }.count
                         let globalNum = screenNumbers[screen.id] ?? 0
-                        let tileTitle: String = {
-                            let base = deviceScreenCount > 1 ? "\(displayName) · 屏 \(ordinal)" : displayName
-                            return globalNum > 0 ? "#\(globalNum)  \(base)" : base
-                        }()
+                        let tileTitle = deviceScreenCount > 1 ? "\(displayName) · 屏 \(ordinal)" : displayName
                         let tileW = max(24, screen.width * scale)
                         let tileH = max(24, screen.height * scale)
+                        let smallTile = tileH <= 96 || tileW <= 140
+                        let badgeH: CGFloat = smallTile ? 20 : 24
+                        let topInset: CGFloat = (globalNum > 0 && tileH < 128) ? badgeH + 6 : 6
 
                         RoundedRectangle(cornerRadius: 9)
                             .fill(accentColor.opacity(focused ? 0.18 : isDragging ? 0.14 : 0.08))
@@ -93,13 +103,13 @@ struct SessionLayoutView: View {
                             .overlay(alignment: .topLeading) {
                                 if globalNum > 0 {
                                     Text("#\(globalNum)")
-                                        .font(.system(size: tileH <= 96 ? 11 : 13, weight: .bold))
+                                        .font(.system(size: smallTile ? 11 : 12.5, weight: .bold))
                                         .foregroundStyle(.white)
-                                        .padding(.horizontal, tileH <= 96 ? 6 : 8)
-                                        .frame(minWidth: tileH <= 96 ? 20 : 26, minHeight: tileH <= 96 ? 20 : 26)
+                                        .padding(.horizontal, smallTile ? 6 : 8)
+                                        .frame(minWidth: badgeH, minHeight: badgeH)
                                         .background(accentColor, in: Capsule())
                                         .overlay(Capsule().stroke(Color.white, lineWidth: 1.5))
-                                        .padding(tileH <= 96 ? 5 : 7)
+                                        .padding(smallTile ? 5 : 7)
                                 }
                             }
                             .overlay {
@@ -119,18 +129,22 @@ struct SessionLayoutView: View {
                                                 .foregroundStyle(accentColor)
                                         }
                                     }
-                                    .padding(6)
+                                    .padding(.top, topInset)
+                                    .padding(.horizontal, 6)
+                                    .padding(.bottom, 6)
                                     VStack(spacing: 2) {
-                                        Image(systemName: local ? "laptopcomputer" : "display")
-                                            .foregroundStyle(accentColor)
-                                        Text(globalNum > 0 ? "#\(globalNum)" : "屏 \(ordinal)").font(.caption2.weight(.semibold))
-                                        if focused {
-                                            Text("焦点")
-                                                .font(.system(size: 10, weight: .semibold))
-                                                .foregroundStyle(accentColor)
-                                        }
+                                        Text(tileTitle)
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                            .lineLimit(1)
+                                        Text("\(Int(screen.width)) × \(Int(screen.height))")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(Theme.secondary)
                                     }
-                                    Image(systemName: local ? "laptopcomputer" : "display")
+                                    .padding(.top, topInset)
+                                    .padding(.horizontal, 4)
+                                    .padding(.bottom, 4)
+                                    Text(globalNum > 0 ? "#\(globalNum)" : "屏 \(ordinal)")
+                                        .font(.caption2.weight(.semibold))
                                 }
                             }
                             .frame(width: tileW, height: tileH)
@@ -145,8 +159,8 @@ struct SessionLayoutView: View {
                                         let rawY = screen.y + Double(value.translation.height) / scale
                                         let (sx, sy) = snapPosition(for: screen, x: rawX, y: rawY, scale: scale)
                                         draggingID = screen.id
-                                        dragX = sx
-                                        dragY = sy
+                                        dragX = sx.rounded()
+                                        dragY = sy.rounded()
                                     }
                                     .onEnded { value in
                                         guard editable else { return }
@@ -154,20 +168,19 @@ struct SessionLayoutView: View {
                                         let rawY = screen.y + Double(value.translation.height) / scale
                                         let (sx, sy) = snapPosition(for: screen, x: rawX, y: rawY, scale: scale)
                                         draggingID = nil
-                                        let finalX = sx.rounded()
-                                        let finalY = sy.rounded()
-                                        guard finalX != screen.x || finalY != screen.y else { return }
+                                        let proposed = SharedScreen(
+                                            id: screen.id,
+                                            deviceID: screen.deviceID,
+                                            nativeID: screen.nativeID,
+                                            x: sx.rounded(),
+                                            y: sy.rounded(),
+                                            width: screen.width,
+                                            height: screen.height
+                                        )
+                                        let resolved = resolveNonOverlappingDrop(proposed)
+                                        guard resolved.x != screen.x || resolved.y != screen.y else { return }
                                         let updatedScreens = screens.map { item -> SharedScreen in
-                                            guard item.id == screen.id else { return item }
-                                            return SharedScreen(
-                                                id: item.id,
-                                                deviceID: item.deviceID,
-                                                nativeID: item.nativeID,
-                                                x: finalX,
-                                                y: finalY,
-                                                width: item.width,
-                                                height: item.height
-                                            )
+                                            item.id == screen.id ? resolved : item
                                         }
                                         let updated = SharedLayout(
                                             sourceDeviceID: layout.sourceDeviceID,
@@ -178,7 +191,7 @@ struct SessionLayoutView: View {
                                     }
                             )
                             .accessibilityElement(children: .ignore)
-                            .accessibilityLabel("\(local ? localName : sourceName)，屏幕 \(ordinal)，\(focused ? "当前键鼠焦点" : "非焦点屏幕")")
+                            .accessibilityLabel("\(displayName)，屏幕 \(ordinal)，\(focused ? "当前键鼠焦点" : "非焦点屏幕")")
                     }
                 }
                 .coordinateSpace(name: "layoutCanvas")
@@ -187,7 +200,7 @@ struct SessionLayoutView: View {
             }
             .frame(minHeight: 220)
 
-            Text(editable ? "拖动屏幕贴合相邻边缘，松手后自动同步到双方电脑。" : "两端屏幕已同步。")
+            Text(editable ? "拖动屏幕自由摆放或贴合边缘，松手后自动同步到全部设备（按住 Option 关闭磁吸）。" : "全部设备屏幕已同步。")
                 .font(.system(size: Theme.captionSize))
                 .foregroundStyle(Theme.secondary)
         }
@@ -197,22 +210,86 @@ struct SessionLayoutView: View {
         .accessibilityIdentifier("session-layout")
     }
 
-    private func snapPosition(for target: SharedScreen, x: Double, y: Double, scale: Double) -> (Double, Double) {
-        let threshold = 10.0 / max(scale, 0.0001)
-        var outX = x
-        var outY = y
-        for other in layout.screens where other.id != target.id {
-            let xEdges = [other.x - target.width, other.x, other.x + other.width, other.x + other.width - target.width]
-            for edge in xEdges where abs(outX - edge) < threshold {
-                outX = edge
-                break
-            }
-            let yEdges = [other.y - target.height, other.y, other.y + other.height, other.y + other.height - target.height]
-            for edge in yEdges where abs(outY - edge) < threshold {
-                outY = edge
-                break
+    private func overlaps(_ a: SharedScreen, _ b: SharedScreen) -> Bool {
+        a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+    }
+
+    private func resolveNonOverlappingDrop(_ candidate: SharedScreen) -> SharedScreen {
+        let others = layout.screens.filter { $0.id != candidate.id }
+        if !others.contains(where: { overlaps(candidate, $0) }) { return candidate }
+        var best: SharedScreen? = nil
+        var bestDistSq = Double.infinity
+        for o in others {
+            let options = [
+                SharedScreen(id: candidate.id, deviceID: candidate.deviceID, nativeID: candidate.nativeID, x: (o.x - candidate.width).rounded(), y: candidate.y, width: candidate.width, height: candidate.height),
+                SharedScreen(id: candidate.id, deviceID: candidate.deviceID, nativeID: candidate.nativeID, x: (o.x + o.width).rounded(), y: candidate.y, width: candidate.width, height: candidate.height),
+                SharedScreen(id: candidate.id, deviceID: candidate.deviceID, nativeID: candidate.nativeID, x: candidate.x, y: (o.y - candidate.height).rounded(), width: candidate.width, height: candidate.height),
+                SharedScreen(id: candidate.id, deviceID: candidate.deviceID, nativeID: candidate.nativeID, x: candidate.x, y: (o.y + o.height).rounded(), width: candidate.width, height: candidate.height),
+            ]
+            for opt in options where !others.contains(where: { overlaps(opt, $0) }) {
+                let dx = opt.x - candidate.x
+                let dy = opt.y - candidate.y
+                let d2 = dx * dx + dy * dy
+                if d2 < bestDistSq {
+                    bestDistSq = d2
+                    best = opt
+                }
             }
         }
-        return (outX, outY)
+        return best ?? candidate
+    }
+
+    private func snapPosition(for target: SharedScreen, x rawX: Double, y rawY: Double, scale: Double) -> (Double, Double) {
+        if NSEvent.modifierFlags.contains(.option) {
+            return (rawX, rawY)
+        }
+        let safeScale = max(scale, 0.0001)
+        let contactSnap = 10.0 / safeScale
+        let alignSnap = 6.0 / safeScale
+        let nearBand = 14.0 / safeScale
+
+        var bestX = rawX
+        var bestXDist = Double.infinity
+        var bestY = rawY
+        var bestYDist = Double.infinity
+
+        let others = layout.screens.filter { $0.id != target.id }
+        for other in others {
+            let yAdjacent = rawY < other.y + other.height + nearBand && rawY + target.height > other.y - nearBand
+            let xAdjacent = rawX < other.x + other.width + nearBand && rawX + target.width > other.x - nearBand
+            if yAdjacent {
+                for edge in [other.x - target.width, other.x + other.width] {
+                    let d = abs(rawX - edge)
+                    if d < contactSnap && d < bestXDist { bestXDist = d; bestX = edge }
+                }
+            }
+            if xAdjacent {
+                for edge in [other.y - target.height, other.y + other.height] {
+                    let d = abs(rawY - edge)
+                    if d < contactSnap && d < bestYDist { bestYDist = d; bestY = edge }
+                }
+            }
+        }
+
+        for other in others {
+            let touchingHoriz = abs(bestX + target.width - other.x) <= nearBand
+                || abs(bestX - (other.x + other.width)) <= nearBand
+            let touchingVert = abs(bestY + target.height - other.y) <= nearBand
+                || abs(bestY - (other.y + other.height)) <= nearBand
+            if touchingVert {
+                for edge in [other.x, other.x + other.width - target.width] {
+                    let d = abs(rawX - edge)
+                    if d < alignSnap && d < bestXDist { bestXDist = d; bestX = edge }
+                }
+            }
+            if touchingHoriz {
+                for edge in [other.y, other.y + other.height - target.height] {
+                    let d = abs(rawY - edge)
+                    if d < alignSnap && d < bestYDist { bestYDist = d; bestY = edge }
+                }
+            }
+        }
+
+        return (bestX, bestY)
     }
 }
