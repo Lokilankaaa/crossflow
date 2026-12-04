@@ -485,10 +485,9 @@ private final class PeerProcessRunner: @unchecked Sendable {
 
             let stdinPipe = Pipe()
             let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
             proc.standardInput = stdinPipe
             proc.standardOutput = stdoutPipe
-            proc.standardError = stderrPipe
+            proc.standardError = FileHandle.nullDevice
 
             self.lock.withLock {
                 self.process = proc
@@ -507,31 +506,31 @@ private final class PeerProcessRunner: @unchecked Sendable {
                 return
             }
 
-            DispatchQueue.global(qos: .utility).async {
-                let handle = stderrPipe.fileHandleForReading
-                while true {
-                    let chunk = handle.availableData
-                    if chunk.isEmpty { break }
-                }
-            }
-
             DispatchQueue.global(qos: .userInitiated).async {
                 let handle = stdoutPipe.fileHandleForReading
                 var buffer = Data()
                 let decoder = JSONDecoder()
                 while true {
-                    let chunk = handle.availableData
-                    if chunk.isEmpty { break }
-                    buffer.append(chunk)
-                    while let nl = buffer.firstIndex(of: 0x0A) {
-                        let line = buffer.prefix(upTo: nl)
-                        buffer.removeSubrange(buffer.startIndex...nl)
-                        if line.isEmpty { continue }
-                        if let parsed = try? decoder.decode(PeerStatusWire.self, from: Data(line)),
-                           parsed.protocolVersion == 3 {
-                            onStatus(parsed)
+                    let keepGoing = autoreleasepool { () -> Bool in
+                        let chunk = handle.availableData
+                        if chunk.isEmpty { return false }
+                        buffer.append(chunk)
+                        while let nl = buffer.firstIndex(of: 0x0A) {
+                            let line = Data(buffer.prefix(upTo: nl))
+                            if nl == buffer.index(before: buffer.endIndex) {
+                                buffer.removeAll(keepingCapacity: true)
+                            } else {
+                                buffer.removeSubrange(buffer.startIndex...nl)
+                            }
+                            if line.isEmpty { continue }
+                            if let parsed = try? decoder.decode(PeerStatusWire.self, from: line),
+                               parsed.protocolVersion == 3 {
+                                onStatus(parsed)
+                            }
                         }
+                        return true
                     }
+                    if !keepGoing { break }
                 }
                 proc.waitUntilExit()
                 let wasStopped = self.lock.withLock { () -> Bool in

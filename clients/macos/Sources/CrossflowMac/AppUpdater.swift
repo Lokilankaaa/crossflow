@@ -1045,9 +1045,13 @@ final class AppUpdater {
         defer { try? handle.close() }
         var hasher = SHA256()
         while true {
-            let chunk = try handle.read(upToCount: 65536)
-            guard let chunk, !chunk.isEmpty else { break }
-            hasher.update(data: chunk)
+            let keepGoing = try autoreleasepool { () -> Bool in
+                let chunk = try handle.read(upToCount: 65536)
+                guard let chunk, !chunk.isEmpty else { return false }
+                hasher.update(data: chunk)
+                return true
+            }
+            if !keepGoing { break }
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
