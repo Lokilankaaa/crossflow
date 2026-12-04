@@ -12,6 +12,20 @@ _暂无未发布变更。_
 
 ---
 
+## [0.4.7] - 2026-12-04
+
+### Fixed
+- **彻底修复 macOS `PeerProcessRunner` 长期运行的 autorelease 内存泄漏（约 60 MB/小时，#8，感谢 @linker2008）**：
+  - `PeerMeshModel.swift` 中 `stdout` 排空循环每次 `availableData` 迭代包入 `autoreleasepool`（仅带出 `Bool`），彻底释放每次读取产生的 16 KB autoreleased `NSData`，长时间运行物理内存稳定在 ~32–34 MB。
+  - 在 `buffer` 变更前以 `Data(buffer.prefix(upTo: nl))` 独立拷贝单行，消除整块 `Data` 写时复制（COW），尾帧直接 `removeAll(keepingCapacity: true)` 避免多余搬移。
+  - 丢弃的 `stderr` 直接重定向至 `FileHandle.nullDevice`，移除冗余管道与常驻后台 GCD 排空线程；同步为 `AppUpdater.computeFileSha256` 读块循环补充 `autoreleasepool`。
+
+### Changed
+- **双端应用内自动更新器支持任意多元组版本号比对（Windows + macOS）**：
+  - `AppUpdater.cs` 与 `AppUpdater.swift` 版本解析与比较由三段固定 `(Major, Minor, Patch)` 升级为 2–8 段任意长度数字元组（支持 `0.4.7.1`、`0.4.7.1-rc.1` 等四段及以上热修版本号），缺失尾段按 `0` 对齐比对，后续发布小补丁热修也可正常触发一键在线更新。
+
+---
+
 ## [0.4.6] - 2026-12-01
 
 ### Fixed
