@@ -240,8 +240,10 @@ internal sealed class AppUpdater
             if (TryParseVersion(clean, out _)) return clean;
         }
         var ver = asm.GetName().Version;
-        if (ver is not null && (ver.Major > 0 || ver.Minor > 0 || ver.Build > 0))
-            return $"{ver.Major}.{ver.Minor}.{Math.Max(ver.Build, 0)}";
+        if (ver is not null && (ver.Major > 0 || ver.Minor > 0 || ver.Build > 0 || ver.Revision > 0))
+            return ver.Revision > 0
+                ? $"{ver.Major}.{ver.Minor}.{Math.Max(ver.Build, 0)}.{ver.Revision}"
+                : $"{ver.Major}.{ver.Minor}.{Math.Max(ver.Build, 0)}";
         return "0.4.1";
     }
 
@@ -253,9 +255,9 @@ internal sealed class AppUpdater
             || raw.Contains("-alpha", StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static bool TryParseVersion(string? raw, out (int Major, int Minor, int Patch, string Pre) parsed)
+    internal static bool TryParseVersion(string? raw, out (int[] Segments, string Pre) parsed)
     {
-        parsed = (0, 0, 0, "");
+        parsed = (Array.Empty<int>(), "");
         if (string.IsNullOrWhiteSpace(raw)) return false;
         string s = raw.Trim().TrimStart('v', 'V');
         int plus = s.IndexOf('+');
@@ -268,12 +270,14 @@ internal sealed class AppUpdater
             s = s[..dash];
         }
         var parts = s.Split('.');
-        if (parts.Length is < 2 or > 4) return false;
-        if (!int.TryParse(parts[0], out int maj) || !int.TryParse(parts[1], out int min)) return false;
-        int pat = 0;
-        if (parts.Length >= 3 && !int.TryParse(parts[2], out pat)) return false;
-        if (maj < 0 || min < 0 || pat < 0) return false;
-        parsed = (maj, min, pat, pre);
+        if (parts.Length is < 2 or > 8) return false;
+        var nums = new int[parts.Length];
+        for (int i = 0; i < parts.Length; i++)
+        {
+            if (!int.TryParse(parts[i], out int n) || n < 0) return false;
+            nums[i] = n;
+        }
+        parsed = (nums, pre);
         return true;
     }
 
@@ -281,9 +285,13 @@ internal sealed class AppUpdater
     {
         if (!TryParseVersion(candidate, out var c) || !TryParseVersion(current, out var cur))
             return 0;
-        if (c.Major != cur.Major) return c.Major.CompareTo(cur.Major);
-        if (c.Minor != cur.Minor) return c.Minor.CompareTo(cur.Minor);
-        if (c.Patch != cur.Patch) return c.Patch.CompareTo(cur.Patch);
+        int segLen = Math.Max(c.Segments.Length, cur.Segments.Length);
+        for (int i = 0; i < segLen; i++)
+        {
+            int cv = i < c.Segments.Length ? c.Segments[i] : 0;
+            int curv = i < cur.Segments.Length ? cur.Segments[i] : 0;
+            if (cv != curv) return cv.CompareTo(curv);
+        }
 
         bool cPre = !string.IsNullOrEmpty(c.Pre);
         bool curPre = !string.IsNullOrEmpty(cur.Pre);

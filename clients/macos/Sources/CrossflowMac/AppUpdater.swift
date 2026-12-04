@@ -825,7 +825,7 @@ final class AppUpdater {
         return lower.contains("-rc") || lower.contains("-beta") || lower.contains("-alpha")
     }
 
-    nonisolated static func parseVersion(_ raw: String) -> (Int, Int, Int, String)? {
+    nonisolated static func parseVersion(_ raw: String) -> ([Int], String)? {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
         if let plus = s.firstIndex(of: "+") {
@@ -836,34 +836,34 @@ final class AppUpdater {
             pre = String(s[s.index(after: dash)...]).trimmingCharacters(in: .whitespaces)
             s = String(s[..<dash])
         }
-        let parts = s.split(separator: ".")
-        guard parts.count >= 2 && parts.count <= 4,
-              let maj = Int(parts[0]), let min = Int(parts[1]),
-              maj >= 0, min >= 0 else { return nil }
-        let pat: Int
-        if parts.count >= 3 {
-            guard let p = Int(parts[2]), p >= 0 else { return nil }
-            pat = p
-        } else {
-            pat = 0
+        let parts = s.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count >= 2 && parts.count <= 8 else { return nil }
+        var nums: [Int] = []
+        nums.reserveCapacity(parts.count)
+        for p in parts {
+            guard let n = Int(p), n >= 0 else { return nil }
+            nums.append(n)
         }
-        return (maj, min, pat, pre)
+        return (nums, pre)
     }
 
     nonisolated static func compareVersions(_ candidate: String, _ current: String) -> Int {
         guard let c = parseVersion(candidate), let cur = parseVersion(current) else { return 0 }
-        if c.0 != cur.0 { return c.0 < cur.0 ? -1 : 1 }
-        if c.1 != cur.1 { return c.1 < cur.1 ? -1 : 1 }
-        if c.2 != cur.2 { return c.2 < cur.2 ? -1 : 1 }
+        let segCount = max(c.0.count, cur.0.count)
+        for i in 0..<segCount {
+            let cv = i < c.0.count ? c.0[i] : 0
+            let curv = i < cur.0.count ? cur.0[i] : 0
+            if cv != curv { return cv < curv ? -1 : 1 }
+        }
 
-        let cPre = !c.3.isEmpty
-        let curPre = !cur.3.isEmpty
+        let cPre = !c.1.isEmpty
+        let curPre = !cur.1.isEmpty
         if !cPre && !curPre { return 0 }
         if !cPre && curPre { return 1 }
         if cPre && !curPre { return -1 }
 
-        let aParts = c.3.split(separator: ".").map(String.init)
-        let bParts = cur.3.split(separator: ".").map(String.init)
+        let aParts = c.1.split(separator: ".").map(String.init)
+        let bParts = cur.1.split(separator: ".").map(String.init)
         let count = max(aParts.count, bParts.count)
         for i in 0..<count {
             if i >= aParts.count { return -1 }
