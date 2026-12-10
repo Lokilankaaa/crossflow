@@ -2350,7 +2350,14 @@ pub fn run(
                                 }
                             }
                             aux_hub.clear_echo_state();
-                            let aux_initiator = preferred_initiator(&local_device_id, &rid);
+                            // Prefer the exact outbound direction that ALREADY pierced any
+                            // workstation/corporate one-way firewall on TCP 24800 (falling back
+                            // to legacy `preferred_initiator` when talking to older <=v0.4.7 peers).
+                            let aux_initiator = if peer.aux_follows_main_initiator {
+                                peer.initiator
+                            } else {
+                                preferred_initiator(&local_device_id, &rid)
+                            };
                             let remote_aux_port = peer.aux_port.unwrap_or_else(|| {
                                 if peer.initiator {
                                     // Outbound main connection: peer_addr.port() is their real listening port.

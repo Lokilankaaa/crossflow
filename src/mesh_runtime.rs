@@ -48,6 +48,8 @@ pub enum MeshControl {
         aux_port: Option<u16>,
         #[serde(default)]
         supports_lock_control: bool,
+        #[serde(default)]
+        aux_follows_main_initiator: bool,
     },
     LayoutSync {
         revision: u64,
@@ -85,6 +87,7 @@ pub struct HandshakedMeshPeer {
     pub layout_screens: Vec<SharedScreen>,
     pub aux_port: Option<u16>,
     pub supports_lock_control: bool,
+    pub aux_follows_main_initiator: bool,
 }
 
 /// Returns true ONLY for real Noise AEAD decryption / passphrase mismatch errors,
@@ -205,6 +208,7 @@ pub fn establish_mesh_peer(
         layout_screens,
         aux_port: local_aux_port,
         supports_lock_control: true,
+        aux_follows_main_initiator: true,
     })?;
 
     let peer_plain = if initiator {
@@ -224,6 +228,7 @@ pub fn establish_mesh_peer(
         layout_screens: peer_screens,
         aux_port: peer_aux_port,
         supports_lock_control: peer_supports_lock,
+        aux_follows_main_initiator: peer_aux_follows_main,
     }) = decode_packet(&peer_plain)?
     else {
         bail!("expected MeshControl::Hello after handshake");
@@ -248,6 +253,7 @@ pub fn establish_mesh_peer(
         layout_screens: peer_screens,
         aux_port: peer_aux_port,
         supports_lock_control: peer_supports_lock,
+        aux_follows_main_initiator: peer_aux_follows_main,
     })
 }
 

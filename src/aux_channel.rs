@@ -1025,8 +1025,8 @@ impl AuxMeshHub {
                                     .name("crossflow-aux-handshake".into())
                                     .spawn(move || {
                                         let _ = stream.set_nonblocking(false);
-                                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                                        let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+                                        let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
                                         if let Ok((ch, remote_id)) = security::handshake_lan_psk(
                                             &mut stream,
                                             &dev,
@@ -1404,17 +1404,28 @@ impl AuxSession {
         let worker = thread::Builder::new()
             .name("crossflow-mesh-aux".into())
             .spawn(move || {
-                // Self-healing loop: if the auxiliary TCP channel drops during sleep/wake or
-                // reconnect races while the main 24800 input channel stays up, automatically
-                // re-establish 24801 so clipboard, IME, and file sync never silently die.
+                // Self-healing loop with bidirectional fallback:
+                // - Attempt 0 uses `initiator` (which follows the main 24800 outbound direction
+                //   on >=v0.4.8 peers, piercing one-way corporate/Windows firewalls immediately).
+                // - Subsequent failed attempts alternate initiator/responder turns cleanly so even
+                //   asymmetric port-24801 firewalls connect without simultaneous-dial split-brain.
+                // - Any user-triggered `send_files` queued while 24801 stays unreachable surfaces
+                //   a clear failure status instead of silently disappearing.
                 let mut last_disc_log: Option<Instant> = None;
+                let mut attempt: u32 = 0;
+                let mut unconnected_since = Instant::now();
                 while !worker_stop.load(Ordering::Acquire) {
                     let mut was_connected = false;
+                    let turn_initiator = if attempt & 1 == 0 {
+                        initiator
+                    } else {
+                        !initiator
+                    };
                     let res = run_aux(
                         None,
                         Some(hub.clone()),
                         peer_aux_addr,
-                        initiator,
+                        turn_initiator,
                         &local_device_id,
                         &expected_remote_id,
                         passphrase.as_deref(),
@@ -1432,6 +1443,15 @@ impl AuxSession {
                     if worker_stop.load(Ordering::Acquire) {
                         break;
                     }
+                    if was_connected {
+                        attempt = 0;
+                        unconnected_since = Instant::now();
+                    } else {
+                        attempt = attempt.saturating_add(1);
+                        if attempt >= 2 && unconnected_since.elapsed() >= Duration::from_secs(5) {
+                            fail_queued_files_when_offline(&send_rx, &worker_slot, peer_aux_addr.port());
+                        }
+                    }
                     let should_log = was_connected
                         || last_disc_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
                     if should_log && let Some(ref log) = log {
@@ -1445,13 +1465,19 @@ impl AuxSession {
                             "aux_disconnected",
                             serde_json::json!({
                                 "peer": peer_tag,
-                                "initiator": initiator,
+                                "initiator": turn_initiator,
+                                "attempt": attempt,
                                 "target": peer_aux_addr.to_string(),
                                 "reason": reason,
                             }),
                         );
                     }
-                    if !sleep_unless_stopped(&worker_stop, AUX_RECONNECT_DELAY) {
+                    let wait = if was_connected {
+                        AUX_RECONNECT_DELAY
+                    } else {
+                        Duration::from_millis(300)
+                    };
+                    if !sleep_unless_stopped(&worker_stop, wait) {
                         break;
                     }
                 }
@@ -1514,6 +1540,48 @@ impl Drop for AuxSession {
     }
 }
 
+fn fail_queued_files_when_offline(
+    send_rx: &Receiver<AuxOutbound>,
+    transfer_slot: &Mutex<Option<(TransferStatus, Instant)>>,
+    aux_port: u16,
+) {
+    while let Ok(msg) = send_rx.try_recv() {
+        if let AuxOutbound::Files(paths) = msg {
+            let display_name = paths
+                .first()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .map(|first| {
+                    if paths.len() == 1 {
+                        first.to_string()
+                    } else {
+                        format!("{first} 等 {} 个项目", paths.len())
+                    }
+                })
+                .unwrap_or_else(|| "文件传输".to_string());
+            publish_transfer(
+                transfer_slot,
+                TransferStatus {
+                    direction: "sending".into(),
+                    state: "failed".into(),
+                    name: display_name,
+                    bytes_done: 0,
+                    bytes_total: 0,
+                    files_done: 0,
+                    files_total: paths.len(),
+                    saved_dir: None,
+                    error: Some(format!(
+                        "文件传输通道（TCP {aux_port}）未连接，请检查防火墙放行 crossflow.exe 或更新双方客户端"
+                    )),
+                    purpose: "direct".into(),
+                    bytes_per_sec: 0,
+                },
+            );
+        }
+    }
+}
+
 fn sleep_unless_stopped(stop: &AtomicBool, total: Duration) -> bool {
     let deadline = Instant::now() + total;
     while !stop.load(Ordering::Acquire) {
@@ -1546,31 +1614,64 @@ fn run_aux(
     log: Option<&Log>,
     was_connected: &mut bool,
 ) -> Result<()> {
-    let (mut stream, mut ch) = if let Some(ref hub) = mesh_hub
-        && !initiator
-    {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut accepted = None;
-        while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
-            if let Some(pair) = hub.take_inbound(expected_remote_id) {
-                accepted = Some(pair);
-                break;
+    let (mut stream, mut ch) = if let Some(ref hub) = mesh_hub {
+        if let Some(pair) = hub.take_inbound(expected_remote_id) {
+            pair
+        } else if !initiator {
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            let mut accepted = None;
+            while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                if let Some(pair) = hub.take_inbound(expected_remote_id) {
+                    accepted = Some(pair);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
             }
-            thread::sleep(Duration::from_millis(25));
+            let Some(pair) = accepted else {
+                return Ok(());
+            };
+            pair
+        } else {
+            let target = peer_aux_addr;
+            let mut established: Option<(TcpStream, SecureChannel)> = None;
+            for _ in 0..3 {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if let Some(pair) = hub.take_inbound(expected_remote_id) {
+                    established = Some(pair);
+                    break;
+                }
+                if let Ok(mut s) = TcpStream::connect_timeout(&target, Duration::from_millis(1200))
+                {
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(4)));
+                    let _ = s.set_write_timeout(Some(Duration::from_secs(4)));
+                    if let Ok((c, remote_id)) =
+                        security::handshake_lan_psk(&mut s, local_device_id, passphrase, true)
+                        && remote_id == expected_remote_id
+                    {
+                        established = Some((s, c));
+                        break;
+                    }
+                }
+                if !sleep_unless_stopped(stop, Duration::from_millis(150)) {
+                    return Ok(());
+                }
+            }
+            let Some(pair) = established else {
+                return Ok(());
+            };
+            pair
         }
-        let Some(pair) = accepted else {
-            return Ok(());
-        };
-        pair
     } else {
         let mut stream = if initiator {
             let target = peer_aux_addr;
             let mut connected = None;
-            for _ in 0..10 {
+            for _ in 0..6 {
                 if stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                if let Ok(s) = TcpStream::connect_timeout(&target, Duration::from_millis(350)) {
+                if let Ok(s) = TcpStream::connect_timeout(&target, Duration::from_millis(1200)) {
                     connected = Some(s);
                     break;
                 }
@@ -1604,8 +1705,8 @@ fn run_aux(
             };
             s
         };
-        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        stream.set_read_timeout(Some(Duration::from_secs(4)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(4)))?;
         let (ch, remote_id) =
             security::handshake_lan_psk(&mut stream, local_device_id, passphrase, initiator)?;
         ensure!(remote_id == expected_remote_id, "aux peer identity mismatch");
@@ -2258,5 +2359,115 @@ mod tests {
         hub.clear_remote_file_offer_from("peer-2");
         assert!(!hub.has_pending_remote_offer());
         hub.stop();
+    }
+
+    #[test]
+    fn aux_mesh_alternating_fallback_connects_across_one_way_firewall() {
+        // Simulate a corporate workstation Windows (no inbound listener reachable -> blocked
+        // firewall) talking to a MacBook (reachable listener). Even if the initial turn had
+        // Windows waiting passively (initiator=false) and Mac dialing Windows's closed port
+        // (initiator=true), the alternating turn fallback MUST connect automatically!
+        let win_id = "b".repeat(64);
+        let mac_id = "a".repeat(64);
+        let pass = Some("office-psk".to_string());
+
+        let mac_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        mac_listener.set_nonblocking(true).unwrap();
+        let mac_addr = mac_listener.local_addr().unwrap();
+
+        // Reserve an immediately-closed port to simulate Windows inbound firewall drop/reject
+        let closed_port = {
+            let tmp = TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        let blocked_win_addr: SocketAddr = format!("127.0.0.1:{closed_port}").parse().unwrap();
+
+        let mac_hub = AuxMeshHub::start(
+            Some(Arc::new(mac_listener)),
+            mac_id.clone(),
+            pass.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let win_hub = AuxMeshHub::start(
+            None, // Inbound blocked on workstation Windows
+            win_id.clone(),
+            pass.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // Intentionally start with the WRONG direction (Mac=initiator trying blocked Windows port,
+        // Windows=responder waiting passively) to prove fallback reverses direction cleanly!
+        let mac_sess = AuxSession::spawn_mesh_peer(
+            mac_hub.clone(),
+            blocked_win_addr,
+            true,
+            mac_id.clone(),
+            win_id.clone(),
+            pass.clone(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            None,
+        );
+        let win_sess = AuxSession::spawn_mesh_peer(
+            win_hub.clone(),
+            mac_addr,
+            false,
+            win_id.clone(),
+            mac_id.clone(),
+            pass,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            None,
+        );
+
+        // Send an encrypted FileOffer from Windows -> Mac; once alternating fallback connects
+        // across the simulated one-way firewall, mac_hub MUST receive the pending offer!
+        win_sess.offer_files(FileOfferMeta {
+            offer_id: 77,
+            display_name: "report.txt".into(),
+            total_files: 1,
+            total_bytes: 128,
+            hash: "fw-test-hash".into(),
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut received = false;
+        while Instant::now() < deadline {
+            if mac_hub.has_pending_remote_offer() {
+                received = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        drop(win_sess);
+        drop(mac_sess);
+        win_hub.stop();
+        mac_hub.clear_remote_file_offer();
+        mac_hub.stop();
+        assert!(
+            received,
+            "aux channel must connect via alternating fallback across one-way firewall"
+        );
+    }
+
+    #[test]
+    fn aux_send_files_reports_clear_error_when_channel_is_blocked() {
+        let (tx, rx) = mpsc::channel();
+        let slot: Mutex<Option<(TransferStatus, Instant)>> = Mutex::new(None);
+        tx.send(AuxOutbound::Files(vec![PathBuf::from("demo").join("slides.pptx")]))
+            .unwrap();
+        fail_queued_files_when_offline(&rx, &slot, 24801);
+        let guard = slot.lock().unwrap();
+        let (st, _) = guard.as_ref().expect("offline send must publish failure status");
+        assert_eq!(st.state, "failed");
+        assert_eq!(st.name, "slides.pptx");
+        assert!(
+            st.error.as_deref().is_some_and(|e| e.contains("24801")),
+            "error should guide user to TCP 24801: {:?}",
+            st.error
+        );
     }
 }
