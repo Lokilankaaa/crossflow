@@ -2457,7 +2457,7 @@ mod tests {
     fn aux_send_files_reports_clear_error_when_channel_is_blocked() {
         let (tx, rx) = mpsc::channel();
         let slot: Mutex<Option<(TransferStatus, Instant)>> = Mutex::new(None);
-        tx.send(AuxOutbound::Files(vec![PathBuf::from("C:\\demo\\slides.pptx")]))
+        tx.send(AuxOutbound::Files(vec![PathBuf::from("demo").join("slides.pptx")]))
             .unwrap();
         fail_queued_files_when_offline(&rx, &slot, 24801);
         let guard = slot.lock().unwrap();
