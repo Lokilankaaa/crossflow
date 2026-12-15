@@ -12,6 +12,16 @@ _暂无未发布变更。_
 
 ---
 
+## [0.4.7.2] - 2026-12-15
+
+### Changed
+- **正式采用 GNU GPL-3.0-only 开源协议并附带 `NOTICE` 署名与品牌保护条款（Windows + macOS）**：
+  - 仓库根目录新增官方全文 `LICENSE`（GNU GPL v3.0 Only）与 `NOTICE`（依据 GPLv3 第 7 条，明确要求保留原作者 `Lokilankaaa` 版权声明与出处、显著标明修改、禁止冒用 `Crossflow` 名称与官方图标二次打包分发，并说明闭源商业双许可联系通道）。
+  - 在 `Cargo.toml`、`crates/crossflow-bridge/Cargo.toml`、Windows `.exe` 文件属性（`Copyright` / `Authors`）与 macOS `Info.plist`（`NSHumanReadableCopyright`）全面写入版权与协议元数据。
+  - Windows 与 macOS 构建打包流程自动随安装包附带 `LICENSE` 与 `NOTICE` 文件。
+
+---
+
 ## [0.4.7.1] - 2026-12-10
 
 ### Fixed

@@ -72,6 +72,8 @@ fi
 cp "$root/clients/design-tokens.json" "$app/Contents/Resources/design-tokens.json"
 cp "$root/examples/layout-two-devices.json" "$app/Contents/Resources/layout-two-devices.json"
 cp "$root/examples/layout-four-screens.json" "$app/Contents/Resources/layout-four-screens.json"
+if [ -f "$root/LICENSE" ]; then cp "$root/LICENSE" "$app/Contents/Resources/LICENSE"; fi
+if [ -f "$root/NOTICE" ]; then cp "$root/NOTICE" "$app/Contents/Resources/NOTICE"; fi
 # Use the explicitly selected native library; never package an older target/release artifact.
 mkdir -p "$app/Contents/Frameworks"
 cp "$bridge_library" "$app/Contents/Frameworks/libcrossflow_bridge.dylib"
