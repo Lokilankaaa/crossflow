@@ -1,0 +1,66 @@
+Crossflow
+Copyright (C) 2026 Lokilankaaa <xw7771428@gmail.com>
+Original Repository: https://github.com/Lokilankaaa/crossflow
+
+================================================================================
+OPEN SOURCE LICENSE (GNU GPL v3.0 Only)
+================================================================================
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, version 3 of the License ONLY (SPDX: GPL-3.0-only).
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the LICENSE file for the full text of GNU GPL v3.0.
+
+================================================================================
+ATTRIBUTION, ORIGIN & TRADEMARK NOTICE (GPLv3 Section 7)
+================================================================================
+
+Pursuant to Section 7(b), 7(c), and 7(e) of the GNU General Public License v3.0:
+
+1. Preservation of Attribution (Section 7(b)):
+   Any copy, redistribution, or derivative work of Crossflow (in source or
+   binary form) MUST preserve this NOTICE file, the LICENSE file, the original
+   copyright notice ("Copyright (C) 2026 Lokilankaaa"), and a clear reference
+   to the original repository (https://github.com/Lokilankaaa/crossflow).
+
+2. Clear Marking of Modifications & No Misrepresentation (Section 7(c)):
+   If you modify Crossflow and distribute the modified version, you MUST
+   prominently state that you changed the files and clearly distinguish your
+   modified version from official releases by Lokilankaaa. You MUST NOT
+   misrepresent the origin of the software or present unofficial/repackaged
+   builds as official Crossflow releases.
+
+3. Trademark & Brand Assets Excluded (Section 7(e)):
+   The GNU GPL v3.0 license does NOT grant any trademark or branding rights to
+   use the name "Crossflow", the official Crossflow app icons/logos, or the
+   author's identity ("Lokilankaaa") to endorse, market, or distribute modified
+   or unofficial builds without prior written permission.
+
+================================================================================
+COMMERCIAL DUAL-LICENSING
+================================================================================
+
+If you wish to incorporate, modify, rebrand, or distribute Crossflow (in whole
+or in part) in a closed-source or proprietary commercial product without
+complying with the copyleft source-disclosure requirements of GNU GPL v3.0, you
+MUST obtain a separate written commercial license from the copyright holder:
+
+  Author / Copyright Holder: Lokilankaaa
+  Email: xw7771428@gmail.com
+  GitHub: https://github.com/Lokilankaaa/crossflow
+
+================================================================================
+中文说明（以英文条款与 LICENSE 原文为准）
+================================================================================
+
+1. 本项目采用 GNU GPL-3.0-only 开源协议：个人及日常办公免费使用完全自由；
+   任何复制、修改、二次打包或商业分发均必须遵守 GPLv3 强传染性条款——
+   必须完整保留原作者（Lokilankaaa）版权声明、本 NOTICE 文件、LICENSE 文件与
+   原仓库链接，并必须以同样的 GPL-3.0-only 协议公开全部修改后的源代码。
+2. 禁止抹除原作者署名，禁止未经许可冒用「Crossflow」名称、官方图标或官方名义
+   进行二次打包、换皮分发或商业售卖。
+3. 如需在闭源/专有商业软件中集成、换皮或分发本项目代码（不履行 GPLv3 开源义务），
+   请先通过邮件联系原作者获取书面商业授权：xw7771428@gmail.com。
