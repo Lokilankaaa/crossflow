@@ -25,6 +25,9 @@ Windows 11 ↔ macOS · N-Device Full Mesh · Pure Rust Core · Native WinUI 3 &
   <img src="https://img.shields.io/badge/Core-Rust%201.85%2B-282A2E?style=flat-square&logo=rust&logoColor=white" alt="Rust Core" />
   <img src="https://img.shields.io/badge/Crypto-Noise__NNpsk0-187345?style=flat-square" alt="Noise Encryption" />
   <img src="https://img.shields.io/badge/Topology-Full%20Mesh%20P2P-2563EB?style=flat-square" alt="Full Mesh P2P" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-GPL--3.0--only-B91C1C?style=flat-square" alt="License: GPL-3.0-only" />
+  </a>
 </p>
 
 <p>
@@ -33,7 +36,8 @@ Windows 11 ↔ macOS · N-Device Full Mesh · Pure Rust Core · Native WinUI 3 &
   <a href="#quick-start">Quick Start</a> ·
   <a href="#shortcuts">Shortcuts</a> ·
   <a href="#architecture">Architecture</a> ·
-  <a href="#build-from-source">Build from Source</a>
+  <a href="#build-from-source">Build from Source</a> ·
+  <a href="#license--commercial-licensing">License</a>
 </p>
 
 <br />
@@ -206,3 +210,17 @@ sh ./scripts/build-macos-ui.sh
 ```
 
 </details>
+
+---
+
+## License & Commercial Licensing
+
+Crossflow is licensed under the [**GNU General Public License v3.0 Only (`GPL-3.0-only`)**](LICENSE), subject to the attribution, origin, and brand terms in [**NOTICE**](NOTICE) pursuant to Section 7 of GPLv3:
+
+- **Free Personal & Everyday Use**: Free to use for personal, educational, and everyday desktop workflows.
+- **Strong Copyleft & Attribution**: Any copy, modification, repackaging, or distribution (in whole or in part) **must**:
+  1. Preserve the original copyright notice (`Copyright (C) 2026 Lokilankaaa`), the `LICENSE` and `NOTICE` files, and a clear link back to `https://github.com/Lokilankaaa/crossflow`;
+  2. Prominently mark modifications and never misrepresent unofficial builds as official Crossflow releases;
+  3. **Release the complete corresponding source code under the same `GPL-3.0-only` license** (closed-source rebranding or proprietary redistribution is prohibited).
+- **Trademarks & Branding**: `GPL-3.0-only` does not grant rights to use the `Crossflow` name, official icons/logos, or the author's identity to market or distribute unofficial or modified builds without written permission.
+- **Commercial Dual-Licensing**: Organizations or developers wishing to embed, rebrand, or distribute Crossflow in a **closed-source / proprietary commercial product** without complying with GPLv3 copyleft obligations must obtain a separate written commercial license from the copyright holder: `xw7771428@gmail.com`.

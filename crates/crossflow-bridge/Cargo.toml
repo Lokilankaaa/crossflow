@@ -3,6 +3,9 @@ name = "crossflow-bridge"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
+authors = ["Lokilankaaa <xw7771428@gmail.com>"]
+license = "GPL-3.0-only"
+repository = "https://github.com/Lokilankaaa/crossflow"
 description = "Read-only C ABI for native Crossflow clients"
 publish = false
 

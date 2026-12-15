@@ -25,6 +25,9 @@ Windows 11 ↔ macOS · N 设备全互联 Full Mesh · 纯 Rust 内核 · 原生
   <img src="https://img.shields.io/badge/Core-Rust%201.85%2B-282A2E?style=flat-square&logo=rust&logoColor=white" alt="Rust Core" />
   <img src="https://img.shields.io/badge/Crypto-Noise__NNpsk0-187345?style=flat-square" alt="Noise Encryption" />
   <img src="https://img.shields.io/badge/Topology-Full%20Mesh%20P2P-2563EB?style=flat-square" alt="Full Mesh P2P" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-GPL--3.0--only-B91C1C?style=flat-square" alt="License: GPL-3.0-only" />
+  </a>
 </p>
 
 <p>
@@ -33,7 +36,8 @@ Windows 11 ↔ macOS · N 设备全互联 Full Mesh · 纯 Rust 内核 · 原生
   <a href="#快速开始">快速开始</a> ·
   <a href="#快捷键速查">快捷键</a> ·
   <a href="#架构设计">架构设计</a> ·
-  <a href="#从源码构建">从源码构建</a>
+  <a href="#从源码构建">从源码构建</a> ·
+  <a href="#开源协议与商业授权">开源协议</a>
 </p>
 
 <br />
@@ -206,3 +210,17 @@ sh ./scripts/build-macos-ui.sh
 ```
 
 </details>
+
+---
+
+## 开源协议与商业授权
+
+本项目采用 [**GNU General Public License v3.0 Only (`GPL-3.0-only`)**](LICENSE) 开源协议，并适用根目录 [**NOTICE**](NOTICE) 中的署名、来源与品牌声明（依据 GPLv3 第 7 条）：
+
+- **个人与日常免费使用**：欢迎个人学习、研究以及在个人或办公电脑上免费使用。
+- **强制开源与保留署名（Copyleft）**：任何复制、修改、二次打包或分发本项目（含部分代码引用与衍生作品）均**必须**：
+  1. 完整保留原作者 `Lokilankaaa` 版权声明、`LICENSE` 与 `NOTICE` 文件及原仓库出处链接；
+  2. 显著标明所作修改，不得将非官方/二次打包版本冒充为官方发布；
+  3. **以同样的 `GPL-3.0-only` 协议公开全部修改后的源代码**，禁止闭源换皮分发或售卖。
+- **名称与图标保护**：`GPL-3.0-only` 许可不包含商标与品牌授权；未经原作者书面许可，不得使用 `Crossflow` 名称、官方应用图标或作者名义进行商业推广、二次打包分发或售卖。
+- **商业双许可（Commercial License）**：如企业或商业产品希望在**闭源/专有软件**中集成、修改或分发 Crossflow（不履行 GPLv3 开源义务），请先联系原作者获取书面商业授权：`xw7771428@gmail.com`。

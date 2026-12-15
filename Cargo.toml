@@ -3,7 +3,10 @@ name = "crossflow"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Shared native core and phase-zero mouse transport experiment"
+authors = ["Lokilankaaa <xw7771428@gmail.com>"]
+license = "GPL-3.0-only"
+repository = "https://github.com/Lokilankaaa/crossflow"
+description = "Low-latency, end-to-end encrypted P2P cross-platform mouse, keyboard, clipboard & file sharing core"
 publish = false
 default-run = "crossflow"
 
