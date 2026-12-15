@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <Version>0.4.7.1</Version>
+    <Version>0.4.7.2</Version>
     <Authors>Lokilankaaa</Authors>
     <Copyright>Copyright (C) 2026 Lokilankaaa</Copyright>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
@@ -35,5 +35,7 @@
     <Content Include="../../../examples/layout-four-screens.json" Link="sample-layout.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../../target/release/crossflow_bridge.dll" Link="crossflow_bridge.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('../../../target/release/crossflow_bridge.dll')" />
     <Content Include="../../../target/release/crossflow.exe" Link="crossflow.exe" CopyToOutputDirectory="PreserveNewest" Condition="Exists('../../../target/release/crossflow.exe')" />
+    <Content Include="../../../LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" Condition="Exists('../../../LICENSE')" />
+    <Content Include="../../../NOTICE" Link="NOTICE" CopyToOutputDirectory="PreserveNewest" Condition="Exists('../../../NOTICE')" />
   </ItemGroup>
 </Project>
