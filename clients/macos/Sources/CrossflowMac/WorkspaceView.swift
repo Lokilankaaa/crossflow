@@ -274,6 +274,11 @@ struct WorkspaceView: View {
                             .buttonStyle(.borderedProminent)
                             .frame(maxWidth: .infinity)
                             .accessibilityIdentifier("device-receive")
+                    } else if peer.state == "searching" {
+                        Button("重新搜索") { peer.start() }
+                            .buttonStyle(.bordered)
+                            .frame(maxWidth: .infinity)
+                            .accessibilityIdentifier("session-research")
                     } else if peer.state == "error" || peer.state == "stopped" || peer.state == "startup_rejected" {
                         Button("重新连接") { peer.start() }
                             .buttonStyle(.borderedProminent)
