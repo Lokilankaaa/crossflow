@@ -25,7 +25,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -45,11 +45,12 @@ use windows_sys::Win32::UI::Input::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BS_PUSHBUTTON, CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, IDC_ARROW,
-    KillTimer, LoadCursorW, MSG, PBT_APMSUSPEND, RegisterClassW, SW_SHOWNOACTIVATE, SendMessageW,
-    SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW,
-    WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_NCCREATE,
-    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETFONT, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
-    WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    KillTimer, LoadCursorW, MSG, PBT_APMSUSPEND, PostMessageW, RegisterClassW, SW_SHOWNOACTIVATE,
+    SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
+    UnregisterClassW, WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_INPUT,
+    WM_NCCREATE, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETFONT, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE,
 };
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -789,6 +790,7 @@ unsafe extern "system" fn window_proc<F: FnMut(CaptureEvent), S: FnMut() -> Capt
             | WM_CLOSE
             | WM_TIMER
             | routed::WM_ROUTED_INPUT
+            | routed::WM_SYNC_FOCUS_SINK
             | WM_DISPLAYCHANGE
             | WM_WTSSESSION_CHANGE
             | WM_POWERBROADCAST
@@ -877,7 +879,7 @@ unsafe extern "system" fn window_proc<F: FnMut(CaptureEvent), S: FnMut() -> Capt
             },
             WM_COMMAND if (wparam >> 16) == 0 => state.command(wparam & 0xffff),
             WM_CLOSE => state.command(STOP),
-            WM_TIMER => {}
+            WM_TIMER | routed::WM_SYNC_FOCUS_SINK => {}
             _ => {}
         }
         let display = slot
@@ -995,6 +997,7 @@ pub fn run_capture_with_status<F: FnMut(CaptureEvent), S: FnMut() -> CaptureStat
         false,
         WindowMode::Diagnostics,
         None,
+        None,
     )
 }
 
@@ -1025,6 +1028,7 @@ pub fn run_capture_headless_with_status<
         false,
         WindowMode::Headless,
         None,
+        None,
     )
 }
 
@@ -1046,7 +1050,19 @@ pub fn run_input_capture_with_status<F: FnMut(CaptureEvent), S: FnMut() -> Captu
         true,
         WindowMode::Diagnostics,
         None,
+        None,
     )
+}
+
+/// Wake the Windows capture thread immediately so its remote-focus sink
+/// updates right after a QuickJump or stop without waiting for the next timer.
+pub fn notify_focus_sync(capture_hwnd: &AtomicUsize) {
+    let raw = capture_hwnd.load(Ordering::Acquire);
+    if raw != 0 {
+        unsafe {
+            PostMessageW(raw as HWND, routed::WM_SYNC_FOCUS_SINK, 0, 0);
+        }
+    }
 }
 
 /// Full physical capture with local delivery suppressed only while focus is
@@ -1066,6 +1082,30 @@ pub fn run_routed_input_capture_with_status<
     stop: Arc<AtomicBool>,
     duration: Option<Duration>,
 ) -> Result<CaptureStats, String> {
+    run_routed_input_capture_with_status_and_hwnd(
+        on_event,
+        status_fn,
+        on_ready,
+        remote_focus,
+        None,
+        stop,
+        duration,
+    )
+}
+
+pub fn run_routed_input_capture_with_status_and_hwnd<
+    F: FnMut(CaptureEvent),
+    S: FnMut() -> CaptureStatus,
+    R: FnOnce(),
+>(
+    on_event: F,
+    status_fn: S,
+    on_ready: R,
+    remote_focus: Arc<AtomicBool>,
+    capture_hwnd: Option<Arc<AtomicUsize>>,
+    stop: Arc<AtomicBool>,
+    duration: Option<Duration>,
+) -> Result<CaptureStats, String> {
     remote_focus.store(false, Ordering::Release);
     run_capture_mode(
         on_event,
@@ -1076,7 +1116,17 @@ pub fn run_routed_input_capture_with_status<
         true,
         WindowMode::Headless,
         Some(remote_focus),
+        capture_hwnd,
     )
+}
+
+struct CaptureHwndGuard(Option<Arc<AtomicUsize>>);
+impl Drop for CaptureHwndGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.0 {
+            slot.store(0, Ordering::Release);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1089,6 +1139,7 @@ fn run_capture_mode<F: FnMut(CaptureEvent), S: FnMut() -> CaptureStatus>(
     full_input: bool,
     window_mode: WindowMode,
     remote_focus: Option<Arc<AtomicBool>>,
+    capture_hwnd: Option<Arc<AtomicUsize>>,
 ) -> Result<CaptureStats, String> {
     if stop.load(Ordering::Acquire) {
         return Ok(CaptureStats::default());
@@ -1369,6 +1420,10 @@ fn run_capture_mode<F: FnMut(CaptureEvent), S: FnMut() -> CaptureStatus>(
             ShowWindow(resources.hwnd, SW_SHOWNOACTIVATE);
         }
     }
+    if let Some(slot) = &capture_hwnd {
+        slot.store(resources.hwnd as usize, Ordering::Release);
+    }
+    let _capture_hwnd_guard = CaptureHwndGuard(capture_hwnd);
     if !state.stop.load(Ordering::Acquire) && catch_unwind(AssertUnwindSafe(on_ready)).is_err() {
         state.stop.store(true, Ordering::Release);
         return Err("capture ready callback panicked; stopped safely".into());

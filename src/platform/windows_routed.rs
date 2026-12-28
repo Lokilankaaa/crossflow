@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW},
     System::{
         LibraryLoader::GetModuleHandleW,
@@ -39,15 +39,23 @@ use windows_sys::Win32::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetAwarenessFromDpiAwarenessContext,
             GetThreadDpiAwarenessContext, SetThreadDpiAwarenessContext,
         },
-        Input::KeyboardAndMouse::{GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW},
+        Input::KeyboardAndMouse::{
+            GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+            KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, SendInput, VK_MENU,
+        },
         WindowsAndMessaging::{
-            CallNextHookEx, GetClipCursor, GetCursorPos, GetPhysicalCursorPos, HHOOK,
-            KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLKHF_UP,
-            LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSLLHOOKSTRUCT, PostMessageW,
-            SetPhysicalCursorPos, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+            BringWindowToTop, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+            GetClipCursor, GetCursorPos, GetForegroundWindow, GetPhysicalCursorPos, HHOOK,
+            HWND_TOPMOST, IsHungAppWindow, IsWindow, IsWindowVisible, KBDLLHOOKSTRUCT,
+            LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLKHF_UP, LLMHF_INJECTED,
+            LLMHF_LOWER_IL_INJECTED, LWA_ALPHA, MSLLHOOKSTRUCT, PostMessageW, RegisterClassW,
+            SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+            SetForegroundWindow, SetLayeredWindowAttributes, SetPhysicalCursorPos, SetWindowPos,
+            SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL,
             WH_MOUSE_LL, WM_APP, WM_COMMAND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
             WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-            WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+            WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_LAYERED,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         },
     },
 };
@@ -340,6 +348,7 @@ struct HookState {
     raw_move_burst_start: Option<Instant>,
 }
 pub(super) const WM_ROUTED_INPUT: u32 = WM_APP + 0x41;
+pub(super) const WM_SYNC_FOCUS_SINK: u32 = WM_APP + 0x42;
 const EVENT_CAPACITY: usize = 256;
 const STALE_HOOK_MIN_RAW_MOVES: u32 = 24;
 const STALE_HOOK_BURST_AGE: Duration = Duration::from_millis(1500);
@@ -821,12 +830,227 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusSinkAction {
+    None,
+    Acquire,
+    Release,
+}
+
+fn next_focus_sink_action(was_active: bool, want_active: bool) -> FocusSinkAction {
+    match (was_active, want_active) {
+        (false, true) => FocusSinkAction::Acquire,
+        (true, false) => FocusSinkAction::Release,
+        _ => FocusSinkAction::None,
+    }
+}
+
+/// Invisible 1x1 tool window that temporarily holds Windows foreground focus
+/// while input is routed to a remote peer.
+///
+/// Why this is required for Windows games:
+/// `WH_MOUSE_LL` suppresses desktop cursor movement (`WM_MOUSEMOVE`), but the
+/// Windows kernel (`win32k`) still delivers Raw Input (`WM_INPUT`) and
+/// `DISCL_FOREGROUND` DirectInput straight to whichever local game window holds
+/// foreground focus. Moving foreground focus onto this invisible tool window
+/// without `AttachThreadInput` cleanly pauses foreground Raw Input / DirectInput
+/// and releases `ClipCursor` in the game while controlling a remote peer, then
+/// restores the previous foreground window the instant focus returns to Windows.
+struct RemoteFocusSink {
+    class_name: Vec<u16>,
+    instance: HINSTANCE,
+    registered: bool,
+    hwnd: HWND,
+    capture_hwnd: HWND,
+    active: Cell<bool>,
+    prev_foreground: Cell<HWND>,
+}
+
+impl RemoteFocusSink {
+    fn create(instance: HINSTANCE, capture_hwnd: HWND) -> Self {
+        let class_name: Vec<u16> = "CrossflowFocusSink\0".encode_utf16().collect();
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(DefWindowProcW),
+            hInstance: instance,
+            lpszClassName: class_name.as_ptr(),
+            ..unsafe { std::mem::zeroed() }
+        };
+        let registered = unsafe { RegisterClassW(&class) } != 0;
+        let hwnd = if registered {
+            let h = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TOPMOST,
+                    class_name.as_ptr(),
+                    class_name.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    null_mut(),
+                    null_mut(),
+                    instance,
+                    null(),
+                )
+            };
+            if !h.is_null() {
+                unsafe {
+                    SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA);
+                    ShowWindow(h, SW_HIDE);
+                }
+            }
+            h
+        } else {
+            null_mut()
+        };
+        Self {
+            class_name,
+            instance,
+            registered,
+            hwnd,
+            capture_hwnd,
+            active: Cell::new(false),
+            prev_foreground: Cell::new(null_mut()),
+        }
+    }
+
+    #[cfg(test)]
+    fn disabled_for_test() -> Self {
+        Self {
+            class_name: Vec::new(),
+            instance: null_mut(),
+            registered: false,
+            hwnd: null_mut(),
+            capture_hwnd: null_mut(),
+            active: Cell::new(false),
+            prev_foreground: Cell::new(null_mut()),
+        }
+    }
+
+    fn sync(&self, want_active: bool) {
+        match next_focus_sink_action(self.active.get(), want_active) {
+            FocusSinkAction::None => {}
+            FocusSinkAction::Acquire => {
+                self.active.set(true);
+                self.acquire();
+            }
+            FocusSinkAction::Release => {
+                self.active.set(false);
+                self.release();
+            }
+        }
+    }
+
+    fn acquire(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            let prev = GetForegroundWindow();
+            if !prev.is_null()
+                && prev != self.hwnd
+                && prev != self.capture_hwnd
+                && IsHungAppWindow(prev) == 0
+            {
+                self.prev_foreground.set(prev);
+            } else {
+                self.prev_foreground.set(null_mut());
+            }
+
+            ShowWindow(self.hwnd, SW_SHOW);
+            SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                1,
+                1,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            SetForegroundWindow(self.hwnd);
+
+            // If Windows Foreground Lock blocked activation (e.g. a foreground game
+            // just consumed physical input), emit a single harmless VK_MENU key-up
+            // (never key-down, so no menu bar ever opens, tagged with INPUT_ORIGIN_TAG
+            // so Crossflow's hooks and Raw Input ignore it) without AttachThreadInput.
+            if GetForegroundWindow() != self.hwnd {
+                let unlock = INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_MENU,
+                            wScan: 0,
+                            dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: super::sink::INPUT_ORIGIN_TAG,
+                        },
+                    },
+                };
+                SendInput(1, &unlock, size_of::<INPUT>() as i32);
+                BringWindowToTop(self.hwnd);
+                SetForegroundWindow(self.hwnd);
+            }
+
+            // Final fallback for stubborn foreground lock on invisible 1x1 tool window.
+            if GetForegroundWindow() != self.hwnd {
+                ShowWindow(self.hwnd, SW_MINIMIZE);
+                ShowWindow(self.hwnd, SW_RESTORE);
+                SetForegroundWindow(self.hwnd);
+            }
+
+            // Never leave an unactivated topmost window hanging around if UIPI blocked us
+            // (e.g., an elevated Administrator game while Crossflow runs at Medium IL).
+            if GetForegroundWindow() != self.hwnd {
+                ShowWindow(self.hwnd, SW_HIDE);
+                self.prev_foreground.set(null_mut());
+            }
+        }
+    }
+
+    fn release(&self) {
+        if self.hwnd.is_null() {
+            self.prev_foreground.set(null_mut());
+            return;
+        }
+        unsafe {
+            let prev = self.prev_foreground.replace(null_mut());
+            if GetForegroundWindow() == self.hwnd
+                && !prev.is_null()
+                && IsWindow(prev) != 0
+                && IsWindowVisible(prev) != 0
+                && IsHungAppWindow(prev) == 0
+            {
+                SetForegroundWindow(prev);
+            }
+            ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+}
+
+impl Drop for RemoteFocusSink {
+    fn drop(&mut self) {
+        self.active.set(false);
+        self.release();
+        unsafe {
+            if !self.hwnd.is_null() {
+                DestroyWindow(self.hwnd);
+                self.hwnd = null_mut();
+            }
+            if self.registered && !self.class_name.is_empty() {
+                UnregisterClassW(self.class_name.as_ptr(), self.instance);
+                self.registered = false;
+            }
+        }
+    }
+}
+
 pub(super) struct RoutedHooks {
     mouse: HHOOK,
     keyboard: HHOOK,
     focus: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     notified_window: HWND,
+    focus_sink: RemoteFocusSink,
     last_reinstall: Cell<Option<Instant>>,
 }
 impl RoutedHooks {
@@ -856,18 +1080,19 @@ impl RoutedHooks {
             });
             Ok(())
         })?;
+        let instance = unsafe { GetModuleHandleW(null()) };
+        if instance.is_null() {
+            return Err(win_error("GetModuleHandleW(hooks)"));
+        }
         let mut hooks = Self {
             mouse: null_mut(),
             keyboard: null_mut(),
             focus,
             stop,
             notified_window: null_mut(),
+            focus_sink: RemoteFocusSink::create(instance, hwnd),
             last_reinstall: Cell::new(None),
         };
-        let instance = unsafe { GetModuleHandleW(null()) };
-        if instance.is_null() {
-            return Err(win_error("GetModuleHandleW(hooks)"));
-        }
         hooks.mouse = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), instance, 0) };
         if hooks.mouse.is_null() {
             return Err(win_error("SetWindowsHookExW(mouse)"));
@@ -885,6 +1110,9 @@ impl RoutedHooks {
     pub(super) fn maintain(&self, status: CaptureStatus) {
         if status != CaptureStatus::Active || self.stop.load(Ordering::Acquire) {
             self.focus.store(false, Ordering::Release);
+            self.focus_sink.sync(false);
+        } else {
+            self.focus_sink.sync(self.focus.load(Ordering::Acquire));
         }
     }
     /// Self-healing watchdog for Windows `LowLevelHooksTimeout` or game anti-cheat
@@ -1155,6 +1383,7 @@ mod tests {
             focus: focus.clone(),
             stop: stop.clone(),
             notified_window: null_mut(),
+            focus_sink: RemoteFocusSink::disabled_for_test(),
             last_reinstall: Cell::new(None),
         };
         for status in [
@@ -1165,16 +1394,26 @@ mod tests {
             focus.store(true, Ordering::Release);
             hooks.maintain(status);
             assert!(!focus.load(Ordering::Acquire));
+            assert!(!hooks.focus_sink.active.get());
         }
         focus.store(true, Ordering::Release);
         hooks.maintain(CaptureStatus::Active);
         assert!(focus.load(Ordering::Acquire));
+        assert!(hooks.focus_sink.active.get());
         stop.store(true, Ordering::Release);
         hooks.maintain(CaptureStatus::Active);
         assert!(!focus.load(Ordering::Acquire));
+        assert!(!hooks.focus_sink.active.get());
         focus.store(true, Ordering::Release);
         drop(hooks);
         assert!(!focus.load(Ordering::Acquire));
+    }
+    #[test]
+    fn focus_sink_state_machine_is_edge_triggered_and_idempotent() {
+        assert_eq!(next_focus_sink_action(false, false), FocusSinkAction::None);
+        assert_eq!(next_focus_sink_action(false, true), FocusSinkAction::Acquire);
+        assert_eq!(next_focus_sink_action(true, true), FocusSinkAction::None);
+        assert_eq!(next_focus_sink_action(true, false), FocusSinkAction::Release);
     }
     #[test]
     fn raw_deltas_coalesce_while_remote_focus_is_active_without_displacing_controls() {
