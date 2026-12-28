@@ -349,6 +349,12 @@ struct HookState {
 }
 pub(super) const WM_ROUTED_INPUT: u32 = WM_APP + 0x41;
 pub(super) const WM_SYNC_FOCUS_SINK: u32 = WM_APP + 0x42;
+
+static TAKE_FOREGROUND_ON_REMOTE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_take_foreground_on_remote(enabled: bool) {
+    TAKE_FOREGROUND_ON_REMOTE.store(enabled, Ordering::Release);
+}
 const EVENT_CAPACITY: usize = 256;
 const STALE_HOOK_MIN_RAW_MOVES: u32 = 24;
 const STALE_HOOK_BURST_AGE: Duration = Duration::from_millis(1500);
@@ -1112,7 +1118,9 @@ impl RoutedHooks {
             self.focus.store(false, Ordering::Release);
             self.focus_sink.sync(false);
         } else {
-            self.focus_sink.sync(self.focus.load(Ordering::Acquire));
+            let want_sink = self.focus.load(Ordering::Acquire)
+                && TAKE_FOREGROUND_ON_REMOTE.load(Ordering::Acquire);
+            self.focus_sink.sync(want_sink);
         }
     }
     /// Self-healing watchdog for Windows `LowLevelHooksTimeout` or game anti-cheat
@@ -1396,14 +1404,30 @@ mod tests {
             assert!(!focus.load(Ordering::Acquire));
             assert!(!hooks.focus_sink.active.get());
         }
+        set_take_foreground_on_remote(false);
         focus.store(true, Ordering::Release);
         hooks.maintain(CaptureStatus::Active);
         assert!(focus.load(Ordering::Acquire));
+        assert!(!hooks.focus_sink.active.get());
+
+        set_take_foreground_on_remote(true);
+        hooks.maintain(CaptureStatus::Active);
+        assert!(focus.load(Ordering::Acquire));
+        assert!(hooks.focus_sink.active.get());
+
+        set_take_foreground_on_remote(false);
+        hooks.maintain(CaptureStatus::Active);
+        assert!(focus.load(Ordering::Acquire));
+        assert!(!hooks.focus_sink.active.get());
+
+        set_take_foreground_on_remote(true);
+        hooks.maintain(CaptureStatus::Active);
         assert!(hooks.focus_sink.active.get());
         stop.store(true, Ordering::Release);
         hooks.maintain(CaptureStatus::Active);
         assert!(!focus.load(Ordering::Acquire));
         assert!(!hooks.focus_sink.active.get());
+        set_take_foreground_on_remote(false);
         focus.store(true, Ordering::Release);
         drop(hooks);
         assert!(!focus.load(Ordering::Acquire));

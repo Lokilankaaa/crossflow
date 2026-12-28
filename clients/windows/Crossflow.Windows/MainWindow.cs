@@ -72,6 +72,7 @@ internal sealed class MainWindow : Window
     private readonly ToggleSwitch clipboardToggle = new();
     private readonly ToggleSwitch inputStateToggle = new();
     private readonly ToggleSwitch screenLockToggle = new();
+    private readonly ToggleSwitch takeForegroundToggle = new();
     private readonly TextBlock serviceStateBadge = new();
     private readonly Button installServiceButton = new();
     private readonly Button uninstallServiceButton = new();
@@ -91,6 +92,7 @@ internal sealed class MainWindow : Window
     private bool updatingClipboardUi;
     private bool updatingInputStateUi;
     private bool updatingScreenLockUi;
+    private bool updatingTakeForegroundUi;
 
     // Customizable Hotkeys collapsible section (pure custom keyboard + mouse side button recorder)
     private readonly Button hotkeysHeaderButton = new();
@@ -574,6 +576,18 @@ internal sealed class MainWindow : Window
             await peerMesh.SetScreenLockAsync(screenLockToggle.IsOn);
         };
         sidebar.Children.Add(screenLockToggle);
+
+        takeForegroundToggle.Header = null;
+        takeForegroundToggle.IsOn = false;
+        takeForegroundToggle.OnContent = "控屏时移出前台焦点（防游戏跟动）";
+        takeForegroundToggle.OffContent = "控屏时移出前台焦点（防游戏跟动）";
+        takeForegroundToggle.FontSize = 12;
+        takeForegroundToggle.Toggled += async (_, _) =>
+        {
+            if (updatingTakeForegroundUi) return;
+            await peerMesh.SetTakeForegroundOnRemoteAsync(takeForegroundToggle.IsOn);
+        };
+        sidebar.Children.Add(takeForegroundToggle);
 
         sidebar.Children.Add(Divider());
 
@@ -2259,6 +2273,12 @@ internal sealed class MainWindow : Window
             updatingScreenLockUi = true;
             screenLockToggle.IsOn = snap.ScreenLocked;
             updatingScreenLockUi = false;
+        }
+        if (takeForegroundToggle.IsOn != snap.TakeForegroundOnRemote)
+        {
+            updatingTakeForegroundUi = true;
+            takeForegroundToggle.IsOn = snap.TakeForegroundOnRemote;
+            updatingTakeForegroundUi = false;
         }
         serviceStateBadge.Text = snap.ServiceModeActive
             ? "运行中"

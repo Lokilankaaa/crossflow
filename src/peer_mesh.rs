@@ -112,6 +112,8 @@ struct PeerConfig {
     #[serde(default = "default_true")]
     input_state_sync: bool,
     #[serde(default)]
+    take_foreground_on_remote: bool,
+    #[serde(default)]
     hotkeys: HotkeyConfig,
 }
 
@@ -139,6 +141,7 @@ impl Default for PeerConfig {
             smart_keymap: false,
             clipboard_sync: true,
             input_state_sync: true,
+            take_foreground_on_remote: false,
             hotkeys: HotkeyConfig::default(),
         }
     }
@@ -189,6 +192,7 @@ struct PeerUiStatus {
     smart_keymap: bool,
     clipboard_sync: bool,
     input_state_sync: bool,
+    take_foreground_on_remote: bool,
     screen_locked: bool,
     service_mode_installed: bool,
     service_mode_active: bool,
@@ -264,6 +268,9 @@ enum UiCommand {
         enabled: bool,
     },
     SetInputStateSync {
+        enabled: bool,
+    },
+    SetTakeForegroundOnRemote {
         enabled: bool,
     },
     SetHotkeys {
@@ -1408,6 +1415,8 @@ pub fn run(
     let smart_keymap_flag = Arc::new(AtomicBool::new(config.smart_keymap));
     let clipboard_sync_flag = Arc::new(AtomicBool::new(config.clipboard_sync));
     let input_state_sync_flag = Arc::new(AtomicBool::new(config.input_state_sync));
+    #[cfg(windows)]
+    crate::platform::windows::set_take_foreground_on_remote(config.take_foreground_on_remote);
     let local_has_focus = Arc::new(AtomicBool::new(true));
     let _keep_awake = crate::power::KeepAwakeGuard::acquire();
 
@@ -1429,6 +1438,7 @@ pub fn run(
                     smart_keymap: config.smart_keymap,
                     clipboard_sync: config.clipboard_sync,
                     input_state_sync: config.input_state_sync,
+                    take_foreground_on_remote: config.take_foreground_on_remote,
                     screen_locked: false,
                     service_mode_installed: false,
                     service_mode_active: false,
@@ -1887,6 +1897,17 @@ pub fn run(
                         Ok(UiCommand::SetInputStateSync { enabled }) => {
                             config.input_state_sync = enabled;
                             input_state_sync_flag.store(enabled, Ordering::Relaxed);
+                            save_config(&config);
+                        }
+                        Ok(UiCommand::SetTakeForegroundOnRemote { enabled }) => {
+                            config.take_foreground_on_remote = enabled;
+                            #[cfg(windows)]
+                            crate::platform::windows::set_take_foreground_on_remote(enabled);
+                            if let Some(ref mut io) = native_io
+                                && let Some(ref mut cap) = io.capture
+                            {
+                                cap.sync_focus_after_quick_jump();
+                            }
                             save_config(&config);
                         }
                         Ok(UiCommand::SetHotkeys { hotkeys }) => {
@@ -3492,6 +3513,7 @@ pub fn run(
                             smart_keymap: config.smart_keymap,
                             clipboard_sync: config.clipboard_sync,
                             input_state_sync: config.input_state_sync,
+                            take_foreground_on_remote: config.take_foreground_on_remote,
                             screen_locked,
                             service_mode_installed,
                             service_mode_active,
@@ -3561,6 +3583,7 @@ pub fn run(
             smart_keymap: config.smart_keymap,
             clipboard_sync: config.clipboard_sync,
             input_state_sync: config.input_state_sync,
+            take_foreground_on_remote: config.take_foreground_on_remote,
             screen_locked,
             service_mode_installed: false,
             service_mode_active: false,
