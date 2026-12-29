@@ -2598,7 +2598,9 @@ pub fn run(
                                     supports_lock_control: peer.supports_lock_control,
                                 },
                             );
-                            if peer_rev > layout_book.revision()
+                            if (peer_rev > layout_book.revision()
+                                || (peer_rev == layout_book.revision()
+                                    && preferred_initiator(&rid, &local_device_id)))
                                 && let Some(ref m) = peer_mode
                             {
                                 let adopted_mode = LayoutScaleMode::parse(m);
@@ -2614,6 +2616,7 @@ pub fn run(
                             let remote_mm = remote_mm_map(&active_peers);
                             let adopted = layout_book
                                 .merge_remote_layout_with_metrics(
+                                    &rid,
                                     peer_rev,
                                     &peer_screens,
                                     &local_device_id,
@@ -2985,13 +2988,16 @@ pub fn run(
 
                 // Merge any received LayoutSync updates
                 for (from_id, rev, screens, remote_mode_str) in inbound_layout_updates {
-                    if rev > layout_book.revision()
+                    if (rev > layout_book.revision()
+                        || (rev == layout_book.revision()
+                            && preferred_initiator(&from_id, &local_device_id)))
                         && let Some(ref m) = remote_mode_str
                     {
                         let adopted_mode = LayoutScaleMode::parse(m);
                         if config.layout_scale_mode != adopted_mode.as_str() {
                             config.layout_scale_mode = adopted_mode.as_str().to_string();
                             save_config(&config);
+                            topology_changed = true;
                             last_status_sig.clear();
                         }
                     }
@@ -3000,6 +3006,7 @@ pub fn run(
                     let remote_scales = remote_scale_map(&active_peers);
                     let remote_mm = remote_mm_map(&active_peers);
                     if let Ok(Some(new_rt)) = layout_book.merge_remote_layout_with_metrics(
+                        &from_id,
                         rev,
                         &screens,
                         &local_device_id,

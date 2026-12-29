@@ -1037,6 +1037,9 @@ impl MeshLayoutBook {
             let mm = remote_mm.get(peer_id).map(Vec::as_slice).unwrap_or(&[]);
             device_groups.push((peer_id.as_str(), displays.as_slice(), scales, mm));
         }
+        // Sort deterministically by device_id so every peer in the mesh computes the
+        // exact same initial 2D arrangement on cold start regardless of which node is local.
+        device_groups.sort_by(|a, b| a.0.cmp(b.0));
 
         let mut placed: Vec<SharedScreen> = Vec::new();
         let mut bindings: Vec<Binding> = Vec::new();
@@ -1086,9 +1089,12 @@ impl MeshLayoutBook {
             if !saved_ok {
                 candidate_screens.clear();
                 candidate_bindings.clear();
-                let rightmost = placed
-                    .iter()
-                    .max_by(|a, b| (a.x + a.width).total_cmp(&(b.x + b.width)));
+                let rightmost = placed.iter().max_by(|a, b| {
+                    (a.x + a.width)
+                        .total_cmp(&(b.x + b.width))
+                        .then_with(|| a.y.total_cmp(&b.y))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
                 let (base_x, base_y) = match rightmost {
                     Some(anchor) => (anchor.x + anchor.width, anchor.y),
                     None => (0.0, 0.0),
@@ -1273,6 +1279,7 @@ impl MeshLayoutBook {
         let empty = BTreeMap::new();
         let empty_mm = BTreeMap::new();
         self.merge_remote_layout_with_metrics(
+            "",
             remote_revision,
             remote_screens,
             local_device_id,
@@ -1289,6 +1296,7 @@ impl MeshLayoutBook {
     #[allow(clippy::too_many_arguments)]
     pub fn merge_remote_layout_with_metrics(
         &mut self,
+        remote_device_id: &str,
         remote_revision: u64,
         remote_screens: &[SharedScreen],
         local_device_id: &str,
@@ -1308,15 +1316,29 @@ impl MeshLayoutBook {
             return Ok(None);
         }
         if remote_revision == self.revision {
-            let mut learned = false;
+            // Deterministic canonical-leader tie-breaker (`remote_device_id < local_device_id`,
+            // matching `preferred_initiator`): if two peers start with the same Lamport revision
+            // but divergent saved positions, both immediately converge without a revision storm.
+            let prefer_remote =
+                !remote_device_id.is_empty() && preferred_initiator(remote_device_id, local_device_id);
+            let mut changed = false;
             for s in remote_screens {
                 let key = pos_key(&s.device_id, &s.native_id);
-                if !self.saved_positions.contains_key(&key) {
-                    self.saved_positions.insert(key, (s.x, s.y));
-                    learned = true;
+                match self.saved_positions.get(&key) {
+                    None => {
+                        self.saved_positions.insert(key, (s.x, s.y));
+                        changed = true;
+                    }
+                    Some(&(ox, oy))
+                        if prefer_remote && ((ox - s.x).abs() > 1e-6 || (oy - s.y).abs() > 1e-6) =>
+                    {
+                        self.saved_positions.insert(key, (s.x, s.y));
+                        changed = true;
+                    }
+                    _ => {}
                 }
             }
-            if !learned {
+            if !changed {
                 return Ok(None);
             }
             return Ok(Some(self.rebuild_with_metrics(
@@ -2060,5 +2082,206 @@ mod tests {
         let (mx, my) = motion[&canonical_screen_id(&mac, 2)];
         assert!((mx - 294.0 / 1470.0).abs() < 1e-6);
         assert!((my - 191.0 / 956.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cold_start_initial_layout_is_identical_on_both_peers() {
+        let mac_id = "1c0e9879".repeat(8);
+        let win_id = "506a6c2e".repeat(8);
+        let d_win = vec![
+            disp("DISPLAY6", 1, -1440., -154., 1440., 2560.),
+            disp("DISPLAY5", 2, 0., 0., 3840., 2160.),
+        ];
+        let s_win = vec![1.25, 2.0];
+        let mm_win = vec![Some((336.0, 597.0)), Some((596.0, 335.0))];
+        let d_mac = vec![disp("1", 1, 0., 0., 1470., 956.)];
+        let s_mac = vec![1.0];
+        let mm_mac = vec![Some((294.0, 191.0))];
+
+        let mut win_book = MeshLayoutBook {
+            revision: 1,
+            saved_positions: HashMap::new(),
+            saved_positions_by_mode: HashMap::new(),
+            active_mode: LayoutScaleMode::PhysicalSize,
+            active_screens: Vec::new(),
+        };
+        let mut mac_book = MeshLayoutBook {
+            revision: 1,
+            saved_positions: HashMap::new(),
+            saved_positions_by_mode: HashMap::new(),
+            active_mode: LayoutScaleMode::PhysicalSize,
+            active_screens: Vec::new(),
+        };
+
+        let mut win_rem = BTreeMap::new();
+        win_rem.insert(mac_id.clone(), d_mac.clone());
+        let mut win_rem_s = BTreeMap::new();
+        win_rem_s.insert(mac_id.clone(), s_mac.clone());
+        let mut win_rem_mm = BTreeMap::new();
+        win_rem_mm.insert(mac_id.clone(), mm_mac.clone());
+
+        let mut mac_rem = BTreeMap::new();
+        mac_rem.insert(win_id.clone(), d_win.clone());
+        let mut mac_rem_s = BTreeMap::new();
+        mac_rem_s.insert(win_id.clone(), s_win.clone());
+        let mut mac_rem_mm = BTreeMap::new();
+        mac_rem_mm.insert(win_id.clone(), mm_win.clone());
+
+        win_book
+            .rebuild_with_metrics(
+                &win_id,
+                &d_win,
+                &s_win,
+                &mm_win,
+                &win_rem,
+                &win_rem_s,
+                &win_rem_mm,
+                LayoutScaleMode::PhysicalSize,
+            )
+            .unwrap();
+        mac_book
+            .rebuild_with_metrics(
+                &mac_id,
+                &d_mac,
+                &s_mac,
+                &mm_mac,
+                &mac_rem,
+                &mac_rem_s,
+                &mac_rem_mm,
+                LayoutScaleMode::PhysicalSize,
+            )
+            .unwrap();
+
+        assert_eq!(win_book.active_screens(), mac_book.active_screens());
+    }
+
+    #[test]
+    fn equal_revision_divergent_layouts_converge_to_canonical_leader() {
+        let mac_id = "1c0e9879".repeat(8); // canonical leader (< win_id)
+        let win_id = "506a6c2e".repeat(8);
+        let d_win = vec![disp("DISPLAY5", 1, 0., 0., 3840., 2160.)];
+        let s_win = vec![2.0];
+        let mm_win = vec![Some((596.0, 335.0))];
+        let d_mac = vec![disp("1", 1, 0., 0., 1470., 956.)];
+        let s_mac = vec![1.0];
+        let mm_mac = vec![Some((294.0, 191.0))];
+
+        let mut win_rem = BTreeMap::new();
+        win_rem.insert(mac_id.clone(), d_mac.clone());
+        let mut win_rem_s = BTreeMap::new();
+        win_rem_s.insert(mac_id.clone(), s_mac.clone());
+        let mut win_rem_mm = BTreeMap::new();
+        win_rem_mm.insert(mac_id.clone(), mm_mac.clone());
+
+        let mut mac_rem = BTreeMap::new();
+        mac_rem.insert(win_id.clone(), d_win.clone());
+        let mut mac_rem_s = BTreeMap::new();
+        mac_rem_s.insert(win_id.clone(), s_win.clone());
+        let mut mac_rem_mm = BTreeMap::new();
+        mac_rem_mm.insert(win_id.clone(), mm_win.clone());
+
+        // Simulate two peers starting at identical revision 10 with divergent saved positions
+        let mut mac_saved = HashMap::new();
+        mac_saved.insert(pos_key(&win_id, "DISPLAY5"), (0.0, 0.0));
+        mac_saved.insert(pos_key(&mac_id, "1"), (151.0, 335.0)); // Mac centered below
+        let mut mac_book = MeshLayoutBook {
+            revision: 10,
+            saved_positions: mac_saved,
+            saved_positions_by_mode: HashMap::new(),
+            active_mode: LayoutScaleMode::PhysicalSize,
+            active_screens: Vec::new(),
+        };
+
+        let mut win_saved = HashMap::new();
+        win_saved.insert(pos_key(&win_id, "DISPLAY5"), (0.0, 0.0));
+        win_saved.insert(pos_key(&mac_id, "1"), (596.0, 0.0)); // Mac to the right (stale!)
+        let mut win_book = MeshLayoutBook {
+            revision: 10,
+            saved_positions: win_saved,
+            saved_positions_by_mode: HashMap::new(),
+            active_mode: LayoutScaleMode::PhysicalSize,
+            active_screens: Vec::new(),
+        };
+
+        mac_book
+            .rebuild_with_metrics(
+                &mac_id,
+                &d_mac,
+                &s_mac,
+                &mm_mac,
+                &mac_rem,
+                &mac_rem_s,
+                &mac_rem_mm,
+                LayoutScaleMode::PhysicalSize,
+            )
+            .unwrap();
+        win_book
+            .rebuild_with_metrics(
+                &win_id,
+                &d_win,
+                &s_win,
+                &mm_win,
+                &win_rem,
+                &win_rem_s,
+                &win_rem_mm,
+                LayoutScaleMode::PhysicalSize,
+            )
+            .unwrap();
+        assert_ne!(win_book.active_screens(), mac_book.active_screens());
+
+        // Leader (Mac) ignores Follower (Win) at equal revision
+        let mac_adopted = mac_book
+            .merge_remote_layout_with_metrics(
+                &win_id,
+                win_book.revision(),
+                win_book.active_screens(),
+                &mac_id,
+                &d_mac,
+                &s_mac,
+                &mm_mac,
+                &mac_rem,
+                &mac_rem_s,
+                &mac_rem_mm,
+                LayoutScaleMode::PhysicalSize,
+            )
+            .unwrap();
+        assert!(mac_adopted.is_none());
+
+        // Follower (Win) adopts Leader (Mac) at equal revision and converges!
+        let win_adopted = win_book
+            .merge_remote_layout_with_metrics(
+                &mac_id,
+                mac_book.revision(),
+                mac_book.active_screens(),
+                &win_id,
+                &d_win,
+                &s_win,
+                &mm_win,
+                &win_rem,
+                &win_rem_s,
+                &win_rem_mm,
+                LayoutScaleMode::PhysicalSize,
+            )
+            .unwrap();
+        assert!(win_adopted.is_some());
+        assert_eq!(win_book.active_screens(), mac_book.active_screens());
+
+        // Second sync is a no-op (zero broadcast storm)
+        let win_second = win_book
+            .merge_remote_layout_with_metrics(
+                &mac_id,
+                mac_book.revision(),
+                mac_book.active_screens(),
+                &win_id,
+                &d_win,
+                &s_win,
+                &mm_win,
+                &win_rem,
+                &win_rem_s,
+                &win_rem_mm,
+                LayoutScaleMode::PhysicalSize,
+            )
+            .unwrap();
+        assert!(win_second.is_none());
     }
 }
