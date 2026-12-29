@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver, sync_channel},
     },
     thread::{self, JoinHandle},
@@ -25,20 +25,35 @@ fn is_uipi_access_denied(error: &str) -> bool {
 }
 
 pub fn inventory() -> Result<Vec<crate::pair_wire::Display>> {
-    windows::displays()
-        .map_err(anyhow::Error::msg)?
-        .into_iter()
-        .map(|display| {
-            Ok(crate::pair_wire::Display {
-                wire_id: windows::receiver_display_id(&display.id)?,
-                native_id: display.id,
-                x: display.x,
-                y: display.y,
-                width: display.width,
-                height: display.height,
-            })
-        })
-        .collect()
+    inventory_with_metrics().map(|(displays, _, _)| displays)
+}
+
+pub fn inventory_with_metrics() -> Result<(
+    Vec<crate::pair_wire::Display>,
+    Vec<f64>,
+    Vec<Option<(f64, f64)>>,
+)> {
+    let native = windows::displays().map_err(anyhow::Error::msg)?;
+    let mut displays = Vec::with_capacity(native.len());
+    let mut scales = Vec::with_capacity(native.len());
+    let mut physical_mm = Vec::with_capacity(native.len());
+    for display in native {
+        displays.push(crate::pair_wire::Display {
+            wire_id: windows::receiver_display_id(&display.id)?,
+            native_id: display.id,
+            x: display.x,
+            y: display.y,
+            width: display.width,
+            height: display.height,
+        });
+        scales.push(if display.scale.is_finite() && (0.5..=8.0).contains(&display.scale) {
+            display.scale
+        } else {
+            1.0
+        });
+        physical_mm.push(display.physical_mm);
+    }
+    Ok((displays, scales, physical_mm))
 }
 
 pub fn platform() -> crate::pair_native::Platform {
@@ -51,6 +66,7 @@ pub fn platform() -> crate::pair_native::Platform {
 pub struct WindowsCapture {
     source: SharedSource,
     stop: Arc<AtomicBool>,
+    capture_hwnd: Arc<AtomicUsize>,
     pulse: Arc<AtomicU64>,
     commands: Receiver<Shortcut>,
     failure: Arc<Mutex<Option<String>>>,
@@ -126,12 +142,14 @@ fn observe_discrete(
 impl WindowsCapture {
     pub fn start(source: SharedSource, log: Log) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
+        let capture_hwnd = Arc::new(AtomicUsize::new(0));
         let pulse = Arc::new(AtomicU64::new(log.ns()));
         let failure = Arc::new(Mutex::new(None));
         let requested_stop = Arc::new(AtomicBool::new(false));
         let (command_tx, commands) = sync_channel(8);
         let (ready_tx, ready_rx) = sync_channel(1);
         let thread_stop = stop.clone();
+        let thread_hwnd = capture_hwnd.clone();
         let thread_pulse = pulse.clone();
         let thread_failure = failure.clone();
         let physical_stop = requested_stop.clone();
@@ -148,7 +166,7 @@ impl WindowsCapture {
             let status_log = log.clone();
             let ready_log = log.clone();
             let ready_pulse = thread_pulse.clone();
-            let result = windows::run_routed_input_capture_with_status(
+            let result = windows::run_routed_input_capture_with_status_and_hwnd(
                 move |event| {
                     let shortcut = match event {
                         CaptureEvent::Toggle => Some(Shortcut::Toggle),
@@ -218,6 +236,7 @@ impl WindowsCapture {
                     let _ = ready_tx.try_send(());
                 },
                 gate,
+                Some(thread_hwnd),
                 thread_stop.clone(),
                 None,
             ).map_err(anyhow::Error::msg);
@@ -232,6 +251,7 @@ impl WindowsCapture {
         let mut capture = Self {
             source,
             stop,
+            capture_hwnd,
             pulse,
             commands,
             failure,
@@ -304,6 +324,7 @@ impl Capture for WindowsCapture {
     fn stop(&mut self) -> Result<()> {
         let revoke = self.source.revoke();
         self.stop.store(true, Ordering::Release);
+        windows::notify_focus_sync(&self.capture_hwnd);
         let deadline = Instant::now() + Duration::from_millis(500);
         while self
             .worker
@@ -323,6 +344,9 @@ impl Capture for WindowsCapture {
     }
     fn warp_local(&mut self, point: Point) -> Result<()> {
         windows::warp_cursor(point.x, point.y).map_err(anyhow::Error::msg)
+    }
+    fn sync_focus_after_quick_jump(&mut self) {
+        windows::notify_focus_sync(&self.capture_hwnd);
     }
 }
 impl Drop for WindowsCapture {

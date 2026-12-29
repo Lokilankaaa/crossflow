@@ -280,6 +280,7 @@ struct PeerStatusWire: Sendable, Equatable, Decodable {
     let smartKeymap: Bool
     let clipboardSync: Bool
     let inputStateSync: Bool?
+    let layoutScaleMode: String?
     let screenLocked: Bool?
     let hotkeys: HotkeyConfigInfo?
     let selectedChannel: String
@@ -312,6 +313,7 @@ struct PeerStatusWire: Sendable, Equatable, Decodable {
         case smartKeymap = "smart_keymap"
         case clipboardSync = "clipboard_sync"
         case inputStateSync = "input_state_sync"
+        case layoutScaleMode = "layout_scale_mode"
         case screenLocked = "screen_locked"
         case hotkeys
         case selectedChannel = "selected_channel"
@@ -412,6 +414,11 @@ private struct SetClipboardCommandWire: Encodable {
 private struct SetInputStateSyncCommandWire: Encodable {
     let op = "set_input_state_sync"
     let enabled: Bool
+}
+
+private struct SetLayoutScaleModeCommandWire: Encodable {
+    let op = "set_layout_scale_mode"
+    let mode: String
 }
 
 private struct SetHotkeysCommandWire: Encodable {
@@ -605,6 +612,7 @@ final class PeerMeshModel {
     var smartKeymap: Bool = true
     var clipboardSync: Bool = true
     var inputStateSync: Bool = true
+    var layoutScaleMode: String = "physical_size"
     var screenLocked: Bool = false
     var hotkeys: HotkeyConfigInfo = .defaults
     var selectedChannel: String = "auto"
@@ -842,6 +850,7 @@ final class PeerMeshModel {
         smartKeymap = s.smartKeymap
         clipboardSync = s.clipboardSync
         inputStateSync = s.inputStateSync ?? true
+        layoutScaleMode = s.layoutScaleMode ?? "physical_size"
         screenLocked = s.screenLocked ?? false
         if let hk = s.hotkeys {
             hotkeys = hk
@@ -967,6 +976,14 @@ final class PeerMeshModel {
     func setInputStateSync(_ enabled: Bool) {
         inputStateSync = enabled
         let cmd = SetInputStateSyncCommandWire(enabled: enabled)
+        if let data = try? JSONEncoder().encode(cmd) {
+            runner.send(data)
+        }
+    }
+
+    func setLayoutScaleMode(_ mode: String) {
+        layoutScaleMode = mode
+        let cmd = SetLayoutScaleModeCommandWire(mode: mode)
         if let data = try? JSONEncoder().encode(cmd) {
             runner.send(data)
         }

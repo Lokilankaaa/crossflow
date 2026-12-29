@@ -72,6 +72,7 @@ internal sealed class MainWindow : Window
     private readonly ToggleSwitch clipboardToggle = new();
     private readonly ToggleSwitch inputStateToggle = new();
     private readonly ToggleSwitch screenLockToggle = new();
+    private readonly ToggleSwitch takeForegroundToggle = new();
     private readonly TextBlock serviceStateBadge = new();
     private readonly Button installServiceButton = new();
     private readonly Button uninstallServiceButton = new();
@@ -91,6 +92,9 @@ internal sealed class MainWindow : Window
     private bool updatingClipboardUi;
     private bool updatingInputStateUi;
     private bool updatingScreenLockUi;
+    private bool updatingTakeForegroundUi;
+    private bool updatingLayoutScaleUi;
+    private readonly ComboBox layoutScaleSelector = new();
 
     // Customizable Hotkeys collapsible section (pure custom keyboard + mouse side button recorder)
     private readonly Button hotkeysHeaderButton = new();
@@ -574,6 +578,18 @@ internal sealed class MainWindow : Window
             await peerMesh.SetScreenLockAsync(screenLockToggle.IsOn);
         };
         sidebar.Children.Add(screenLockToggle);
+
+        takeForegroundToggle.Header = null;
+        takeForegroundToggle.IsOn = false;
+        takeForegroundToggle.OnContent = "控屏时移出前台焦点（防游戏跟动）";
+        takeForegroundToggle.OffContent = "控屏时移出前台焦点（防游戏跟动）";
+        takeForegroundToggle.FontSize = 12;
+        takeForegroundToggle.Toggled += async (_, _) =>
+        {
+            if (updatingTakeForegroundUi) return;
+            await peerMesh.SetTakeForegroundOnRemoteAsync(takeForegroundToggle.IsOn);
+        };
+        sidebar.Children.Add(takeForegroundToggle);
 
         sidebar.Children.Add(Divider());
 
@@ -1525,9 +1541,24 @@ internal sealed class MainWindow : Window
         header.Children.Add(titleStack);
 
         var tools = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        layoutScaleSelector.FontSize = 12.5;
+        layoutScaleSelector.MinWidth = 114;
+        layoutScaleSelector.CornerRadius = new CornerRadius(8);
+        layoutScaleSelector.Items.Add(new ComboBoxItem { Content = "按物理尺寸", Tag = "physical_size" });
+        layoutScaleSelector.Items.Add(new ComboBoxItem { Content = "按系统缩放", Tag = "logical" });
+        layoutScaleSelector.Items.Add(new ComboBoxItem { Content = "原生像素", Tag = "native" });
+        layoutScaleSelector.SelectedIndex = 0;
+        AutomationProperties.SetAutomationId(layoutScaleSelector, "layout-scale-mode");
+        layoutScaleSelector.SelectionChanged += async (_, _) =>
+        {
+            if (updatingLayoutScaleUi || closing) return;
+            if (layoutScaleSelector.SelectedItem is ComboBoxItem { Tag: string mode })
+                await peerMesh.SetLayoutScaleModeAsync(mode);
+        };
         undoLayout = ToolButton("撤销", "layout-undo", () => RestoreLayoutHistory(false));
         redoLayout = ToolButton("重做", "layout-redo", () => RestoreLayoutHistory(true));
         var fitButton = ToolButton("适应画布", "fit-layout", Draw);
+        tools.Children.Add(layoutScaleSelector);
         tools.Children.Add(undoLayout);
         tools.Children.Add(redoLayout);
         tools.Children.Add(fitButton);
@@ -2222,6 +2253,16 @@ internal sealed class MainWindow : Window
             primaryAction.BorderThickness = new Thickness(0);
             primaryAction.IsEnabled = !closing;
         }
+        else if (snap.State == "searching")
+        {
+            primaryAction.Visibility = Visibility.Visible;
+            primaryAction.Content = "重新搜索";
+            primaryAction.Background = theme.Brush("background");
+            primaryAction.Foreground = theme.Brush("text");
+            primaryAction.BorderBrush = theme.Brush("border");
+            primaryAction.BorderThickness = new Thickness(1);
+            primaryAction.IsEnabled = !closing;
+        }
         else if (snap.State is "error" or "stopped")
         {
             primaryAction.Visibility = Visibility.Visible;
@@ -2259,6 +2300,27 @@ internal sealed class MainWindow : Window
             updatingScreenLockUi = true;
             screenLockToggle.IsOn = snap.ScreenLocked;
             updatingScreenLockUi = false;
+        }
+        if (takeForegroundToggle.IsOn != snap.TakeForegroundOnRemote)
+        {
+            updatingTakeForegroundUi = true;
+            takeForegroundToggle.IsOn = snap.TakeForegroundOnRemote;
+            updatingTakeForegroundUi = false;
+        }
+        if (!layoutScaleSelector.IsDropDownOpen)
+        {
+            int desiredModeIdx = snap.LayoutScaleMode switch
+            {
+                "logical" => 1,
+                "native" => 2,
+                _ => 0
+            };
+            if (layoutScaleSelector.SelectedIndex != desiredModeIdx)
+            {
+                updatingLayoutScaleUi = true;
+                layoutScaleSelector.SelectedIndex = desiredModeIdx;
+                updatingLayoutScaleUi = false;
+            }
         }
         serviceStateBadge.Text = snap.ServiceModeActive
             ? "运行中"
@@ -2773,7 +2835,7 @@ internal sealed class MainWindow : Window
         string numbersSig = string.Join(",", snap.ScreenNumbers.Select(n => $"{n.Number}:{n.ScreenId}"));
         if (snap.SharedLayout is { Screens.Count: > 0 } shared)
         {
-            string sig = string.Join("|", shared.Screens.Select(s => $"{s.Id}:{s.X:R},{s.Y:R},{s.Width:R},{s.Height:R}")) + "#" + numbersSig;
+            string sig = snap.LayoutScaleMode + "|" + string.Join("|", shared.Screens.Select(s => $"{s.Id}:{s.X:R},{s.Y:R},{s.Width:R},{s.Height:R}")) + "#" + numbersSig;
             if (sig != lastLayoutSignature)
             {
                 if (DateTimeOffset.UtcNow < ignoreStaleLayoutUntil
@@ -2799,7 +2861,7 @@ internal sealed class MainWindow : Window
         else
         {
             activeSharedLayout = null;
-            string localSig = "local:" + string.Join("|", snap.LocalDisplays.Select(d => $"{d.NativeId}:{d.X:R},{d.Y:R},{d.Width:R},{d.Height:R}")) + "#" + numbersSig;
+            string localSig = "local:" + snap.LayoutScaleMode + "|" + string.Join("|", snap.LocalDisplays.Select(d => $"{d.NativeId}:{d.X:R},{d.Y:R},{d.Width:R},{d.Height:R}")) + "#" + numbersSig;
             if (localSig != lastLayoutSignature)
             {
                 lastLayoutSignature = localSig;
@@ -2852,8 +2914,9 @@ internal sealed class MainWindow : Window
         bool missingAny = layout.Screens.Any(s => !screenNumbers.ContainsKey(s.Id));
         if (!missingAny) return;
         double minY = layout.Screens.Min(s => s.Y);
+        double rowBand = Math.Clamp(layout.Screens.Min(s => s.Height) * 0.45, 60.0, 360.0);
         var ordered = layout.Screens
-            .OrderBy(s => (long)Math.Floor((s.Y - minY) / 360.0))
+            .OrderBy(s => (long)Math.Floor((s.Y - minY) / rowBand))
             .ThenBy(s => (long)Math.Round(s.X))
             .ThenBy(s => (long)Math.Round(s.Y))
             .ThenBy(s => s.Id, StringComparer.Ordinal)
@@ -2960,7 +3023,7 @@ internal sealed class MainWindow : Window
 
                 var labelBlock = new TextBlock
                 {
-                    Text = $"{ScreenName(screen.Id)} ({screen.Width:g}×{screen.Height:g})",
+                    Text = $"{ScreenName(screen.Id)} ({FormatScreenMetric(screen.Width, screen.Height)})",
                     FontSize = 12,
                     Foreground = theme.Brush("text"),
                     TextTrimming = TextTrimming.CharacterEllipsis,
@@ -3022,7 +3085,7 @@ internal sealed class MainWindow : Window
             activeSharedLayout = updatedShared;
             layout = candidate;
             string numbersSig = string.Join(",", currentSnap.ScreenNumbers.Select(n => $"{n.Number}:{n.ScreenId}"));
-            lastLayoutSignature = string.Join("|", updatedShared.Screens.Select(s => $"{s.Id}:{s.X:R},{s.Y:R},{s.Width:R},{s.Height:R}")) + "#" + numbersSig;
+            lastLayoutSignature = currentSnap.LayoutScaleMode + "|" + string.Join("|", updatedShared.Screens.Select(s => $"{s.Id}:{s.X:R},{s.Y:R},{s.Width:R},{s.Height:R}")) + "#" + numbersSig;
             ignoreStaleLayoutUntil = DateTimeOffset.UtcNow.AddMilliseconds(700);
             ClearNotice();
             await peerMesh.ApplyLayoutAsync(updatedShared);
@@ -3128,7 +3191,7 @@ internal sealed class MainWindow : Window
             }
             if (!tinyTile)
             {
-                var resLabel = Text($"{screen.Width:g} × {screen.Height:g}", "caption", true);
+                var resLabel = Text(FormatScreenMetric(screen.Width, screen.Height), "caption", true);
                 resLabel.FontSize = smallTile ? 10 : 11;
                 resLabel.MaxWidth = textWidth;
                 resLabel.TextAlignment = TextAlignment.Center;
@@ -3245,6 +3308,16 @@ internal sealed class MainWindow : Window
             Canvas.SetTop(banner, 14);
             canvas.Children.Add(banner);
         }
+    }
+
+    private string FormatScreenMetric(double width, double height)
+    {
+        if (string.Equals(currentSnap.LayoutScaleMode, "physical_size", StringComparison.Ordinal))
+        {
+            double inches = Math.Sqrt(width * width + height * height) / 25.4;
+            return $"{inches:F1}\" · {width:0}×{height:0} mm";
+        }
+        return $"{width:g} × {height:g}";
     }
 
     private LayoutDocument Replace(ScreenLayout screen) =>

@@ -35,6 +35,12 @@ const MAX_RECORDS: usize = 256;
 pub const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(120);
 const VERIFY_INTERVAL: Duration = Duration::from_secs(30);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(45);
+/// On macOS a Wi-Fi reassociation/roam can drop multicast membership on the
+/// mDNS socket even though the IPv4 address does not change. `mdns-sd` only
+/// rejoins groups when addresses change, so while no peer is known we rotate
+/// the daemon to re-join multicast and avoid staying deaf after such an event.
+const IDLE_DAEMON_ROTATE_AFTER: Duration = Duration::from_secs(60);
+const DAEMON_RESTART_BACKOFF: Duration = Duration::from_secs(2);
 
 /// Explicit public metadata only. Do not use an OS hostname, account name, path,
 /// pairing secret, or identity public/private key as a device ID or default name.
@@ -506,6 +512,97 @@ fn shutdown(daemon: &ServiceDaemon, fullname: Option<&str>, service_type: &str) 
     }
 }
 
+fn sleep_unless_stopped(stop: &AtomicBool, duration: Duration) -> bool {
+    let deadline = Instant::now() + duration;
+    while !stop.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(50)));
+    }
+    true
+}
+
+fn idle_rotation_due(cache_empty: bool, daemon_age: Duration) -> bool {
+    cache_empty && daemon_age >= IDLE_DAEMON_ROTATE_AFTER
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_daemon_session(
+    daemon: &ServiceDaemon,
+    config: &DiscoveryConfig,
+    service_type: &'static str,
+    own: Option<&str>,
+    cache: &mut Cache,
+    stop: &AtomicBool,
+    shared: &Mutex<DiscoverySnapshot>,
+    fullname: &mut Option<String>,
+) -> Result<()> {
+    let monitor = daemon.monitor()?;
+    daemon.set_ip_check_interval(5)?;
+    let mut events = daemon.browse(service_type)?;
+    if let Some(ad) = &config.advertisement {
+        let service = ad.service_for(service_type)?;
+        *fullname = Some(service.get_fullname().to_owned());
+        daemon.register(service)?;
+    }
+    let started = Instant::now();
+    let mut verified = Instant::now();
+    let mut refreshed = Instant::now();
+    publish(shared, DiscoveryState::Browsing, cache, None);
+    while !stop.load(Ordering::Acquire) {
+        // Bound work per cycle so noisy LAN traffic cannot starve stop.
+        for _ in 0..64 {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            match events.try_recv() {
+                Ok(ServiceEvent::ServiceResolved(service)) => {
+                    cache.resolved(&service, config.compatible_protocol, own, Instant::now())
+                }
+                Ok(ServiceEvent::ServiceRemoved(_, fullname)) => cache.removed(&fullname),
+                Ok(_) => {}
+                Err(mdns_sd::TryRecvError::Empty) => break,
+                Err(mdns_sd::TryRecvError::Disconnected) => bail!("browse stopped"),
+            }
+        }
+        for _ in 0..64 {
+            match monitor.try_recv() {
+                Ok(DaemonEvent::Error(_)) => bail!("daemon error"),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        let now = Instant::now();
+        cache.expire(now);
+        if idle_rotation_due(cache.records.is_empty(), now.duration_since(started)) {
+            return Ok(());
+        }
+        if now.duration_since(verified) >= VERIFY_INTERVAL {
+            // Nonresponsive records are flushed by mdns-sd after 10 seconds.
+            // Queue pressure is harmless: expiry remains a hard local bound.
+            for name in cache.records.keys() {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = daemon.verify(name.clone(), Duration::from_secs(10));
+            }
+            verified = now;
+        }
+        if now.duration_since(refreshed) >= REFRESH_INTERVAL {
+            // Re-browse provides current DNS cache/address updates even when
+            // an unchanged peer does not emit another resolved event.
+            daemon.stop_browse(service_type)?;
+            events = daemon.browse(service_type)?;
+            refreshed = now;
+        }
+        publish(shared, DiscoveryState::Browsing, cache, None);
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
 fn run(
     config: DiscoveryConfig,
     service_type: &'static str,
@@ -516,106 +613,83 @@ fn run(
         service_type,
         ..Cache::default()
     };
-    if stop.load(Ordering::Acquire) {
-        publish(shared, DiscoveryState::Stopped, &cache, None);
-        return;
-    }
-    let Ok(daemon) = ServiceDaemon::new() else {
-        publish(
-            shared,
-            DiscoveryState::Error,
-            &cache,
-            Some("mdns_start_failed"),
-        );
-        return;
-    };
     let own = config.local_device_id.as_deref().or_else(|| {
         config
             .advertisement
             .as_ref()
             .map(|ad| ad.device_id.as_str())
     });
-    let mut fullname = None;
-    let result = (|| -> Result<()> {
-        let monitor = daemon.monitor()?;
-        daemon.set_ip_check_interval(5)?;
-        let mut events = daemon.browse(service_type)?;
-        if let Some(ad) = &config.advertisement {
-            let service = ad.service_for(service_type)?;
-            fullname = Some(service.get_fullname().to_owned());
-            daemon.register(service)?;
-        }
-        let mut verified = Instant::now();
-        let mut refreshed = Instant::now();
-        publish(shared, DiscoveryState::Browsing, &cache, None);
-        while !stop.load(Ordering::Acquire) {
-            // Bound work per cycle so noisy LAN traffic cannot starve stop.
-            for _ in 0..64 {
-                if stop.load(Ordering::Acquire) {
-                    break;
+    while !stop.load(Ordering::Acquire) {
+        let daemon = match ServiceDaemon::new() {
+            Ok(daemon) => daemon,
+            Err(_) => {
+                publish(
+                    shared,
+                    DiscoveryState::Error,
+                    &cache,
+                    Some("mdns_start_failed"),
+                );
+                if sleep_unless_stopped(stop, DAEMON_RESTART_BACKOFF) {
+                    cache.records.clear();
+                    publish(shared, DiscoveryState::Stopped, &cache, None);
+                    return;
                 }
-                match events.try_recv() {
-                    Ok(ServiceEvent::ServiceResolved(service)) => {
-                        cache.resolved(&service, config.compatible_protocol, own, Instant::now())
-                    }
-                    Ok(ServiceEvent::ServiceRemoved(_, fullname)) => cache.removed(&fullname),
-                    Ok(_) => {}
-                    Err(mdns_sd::TryRecvError::Empty) => break,
-                    Err(mdns_sd::TryRecvError::Disconnected) => bail!("browse stopped"),
-                }
+                continue;
             }
-            for _ in 0..64 {
-                match monitor.try_recv() {
-                    Ok(DaemonEvent::Error(_)) => bail!("daemon error"),
-                    Ok(_) => {}
-                    Err(_) => break,
-                }
-            }
-            let now = Instant::now();
-            cache.expire(now);
-            if now.duration_since(verified) >= VERIFY_INTERVAL {
-                // Nonresponsive records are flushed by mdns-sd after 10 seconds.
-                // Queue pressure is harmless: expiry remains a hard local bound.
-                for name in cache.records.keys() {
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let _ = daemon.verify(name.clone(), Duration::from_secs(10));
-                }
-                verified = now;
-            }
-            if now.duration_since(refreshed) >= REFRESH_INTERVAL {
-                // Re-browse provides current DNS cache/address updates even when
-                // an unchanged peer does not emit another resolved event.
-                daemon.stop_browse(service_type)?;
-                events = daemon.browse(service_type)?;
-                refreshed = now;
-            }
-            publish(shared, DiscoveryState::Browsing, &cache, None);
-            thread::sleep(Duration::from_millis(20));
-        }
-        Ok(())
-    })();
-    publish(shared, DiscoveryState::Stopping, &cache, None);
-    let cleanup = shutdown(&daemon, fullname.as_deref(), service_type);
-    cache.records.clear();
-    if cleanup.is_err() {
-        publish(
+        };
+        let mut fullname = None;
+        let result = run_daemon_session(
+            &daemon,
+            &config,
+            service_type,
+            own,
+            &mut cache,
+            stop,
             shared,
-            DiscoveryState::Error,
-            &cache,
-            Some("mdns_shutdown_unconfirmed"),
+            &mut fullname,
         );
-    } else if result.is_err() {
-        publish(
-            shared,
-            DiscoveryState::Error,
-            &cache,
-            Some("mdns_operation_failed"),
-        );
-    } else {
-        publish(shared, DiscoveryState::Stopped, &cache, None);
+        if stop.load(Ordering::Acquire) {
+            publish(shared, DiscoveryState::Stopping, &cache, None);
+            let cleanup = shutdown(&daemon, fullname.as_deref(), service_type);
+            cache.records.clear();
+            if cleanup.is_err() {
+                publish(
+                    shared,
+                    DiscoveryState::Error,
+                    &cache,
+                    Some("mdns_shutdown_unconfirmed"),
+                );
+            } else {
+                publish(shared, DiscoveryState::Stopped, &cache, None);
+            }
+            return;
+        }
+        // Rotate on idle expiry, or replace the daemon after an operation error.
+        let cleanup = shutdown(&daemon, fullname.as_deref(), service_type);
+        if cleanup.is_err() {
+            publish(
+                shared,
+                DiscoveryState::Error,
+                &cache,
+                Some("mdns_shutdown_unconfirmed"),
+            );
+        }
+        if result.is_err() {
+            publish(
+                shared,
+                DiscoveryState::Error,
+                &cache,
+                Some("mdns_operation_failed"),
+            );
+            if sleep_unless_stopped(stop, DAEMON_RESTART_BACKOFF) {
+                cache.records.clear();
+                publish(shared, DiscoveryState::Stopped, &cache, None);
+                return;
+            }
+        }
     }
+    cache.records.clear();
+    publish(shared, DiscoveryState::Stopped, &cache, None);
 }
 
 #[cfg(test)]
@@ -743,6 +817,19 @@ mod tests {
         assert!(matches!(
             default_device_name(),
             "Crossflow Windows PC" | "Crossflow Mac" | "Crossflow Linux PC" | "Crossflow device"
+        ));
+    }
+
+    #[test]
+    fn idle_daemon_rotation_only_when_no_candidates_and_aged() {
+        assert!(!idle_rotation_due(
+            true,
+            IDLE_DAEMON_ROTATE_AFTER - Duration::from_millis(1)
+        ));
+        assert!(idle_rotation_due(true, IDLE_DAEMON_ROTATE_AFTER));
+        assert!(!idle_rotation_due(
+            false,
+            IDLE_DAEMON_ROTATE_AFTER * 10
         ));
     }
 

@@ -274,6 +274,11 @@ struct WorkspaceView: View {
                             .buttonStyle(.borderedProminent)
                             .frame(maxWidth: .infinity)
                             .accessibilityIdentifier("device-receive")
+                    } else if peer.state == "searching" {
+                        Button("重新搜索") { peer.start() }
+                            .buttonStyle(.bordered)
+                            .frame(maxWidth: .infinity)
+                            .accessibilityIdentifier("session-research")
                     } else if peer.state == "error" || peer.state == "stopped" || peer.state == "startup_rejected" {
                         Button("重新连接") { peer.start() }
                             .buttonStyle(.borderedProminent)
@@ -1183,7 +1188,7 @@ struct WorkspaceView: View {
                                 .foregroundStyle(.white)
                                 .frame(width: 20, height: 20)
                                 .background(color, in: Circle())
-                            Text("屏幕 \(sIdx + 1) (\(Int(screen.width))×\(Int(screen.height)))")
+                            Text("屏幕 \(sIdx + 1) (\(formatScreenMetric(width: screen.width, height: screen.height)))")
                                 .font(.system(size: 12))
                                 .lineLimit(1)
                             Spacer()
@@ -1217,7 +1222,7 @@ struct WorkspaceView: View {
                             .foregroundStyle(.white)
                             .frame(width: 20, height: 20)
                             .background(Theme.accent, in: Circle())
-                        Text("屏幕 \(idx + 1) (\(Int(d.width))×\(Int(d.height)))")
+                        Text("屏幕 \(idx + 1) (\(formatScreenMetric(width: d.width, height: d.height)))")
                             .font(.system(size: 12))
                             .lineLimit(1)
                         Spacer()
@@ -1244,6 +1249,18 @@ struct WorkspaceView: View {
                         .foregroundStyle(Theme.secondary)
                 }
                 Spacer()
+                Picker("", selection: Binding(
+                    get: { peer.layoutScaleMode },
+                    set: { peer.setLayoutScaleMode($0) }
+                )) {
+                    Text("按物理尺寸").tag("physical_size")
+                    Text("按系统缩放").tag("logical")
+                    Text("原生像素").tag("native")
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .controlSize(.small)
+                .frame(width: 112)
                 if !undoStack.isEmpty && peer.sharedLayout != nil {
                     Button("撤销") {
                         if let prev = undoStack.popLast() {
@@ -1284,6 +1301,7 @@ struct WorkspaceView: View {
                     localName: peer.localName,
                     deviceNames: nameMap,
                     screenNumbers: screenNumberMap,
+                    layoutScaleMode: peer.layoutScaleMode,
                     editable: true,
                     onCommitLayout: { updated in
                         commitLayout(updated, recordUndo: true)
@@ -1439,6 +1457,14 @@ struct WorkspaceView: View {
         default:
             return xfer.error ?? "请重试"
         }
+    }
+
+    private func formatScreenMetric(width: Double, height: Double) -> String {
+        if peer.layoutScaleMode == "physical_size" {
+            let inches = hypot(width, height) / 25.4
+            return String(format: "%.1f\" · %.0f×%.0f mm", inches, width, height)
+        }
+        return "\(Int(width))×\(Int(height))"
     }
 
     private func formatBytes(_ bytes: UInt64) -> String {

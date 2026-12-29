@@ -160,6 +160,12 @@ impl SharedSource {
     ) {
         self.lock().route.set_peer_profiles(profiles);
     }
+    pub fn set_screen_motion_scales(
+        &self,
+        scales: std::collections::HashMap<String, (f64, f64)>,
+    ) {
+        self.lock().route.set_screen_motion_scales(scales);
+    }
     pub fn has_held_physical_input(&self) -> bool {
         let state = self.lock();
         let queue = state.route.input.lock().unwrap_or_else(|e| e.into_inner());

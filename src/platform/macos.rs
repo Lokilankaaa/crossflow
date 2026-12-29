@@ -81,6 +81,7 @@ struct CGRect {
 unsafe extern "C" {
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGDisplayScreenSize(display: u32) -> CGSize;
     fn CGDisplayIsActive(display: u32) -> u32;
     fn CGDisplayIsAsleep(display: u32) -> u32;
     fn CGDisplayIsBuiltin(display: u32) -> u32;
@@ -344,16 +345,39 @@ fn display_snapshot() -> Result<DisplaySnapshot, AdapterError> {
 /// Read-only physical display discovery for the authenticated session protocol.
 /// IDs are CGDirectDisplayID, not UI layout labels or array indexes.
 pub fn native_displays() -> anyhow::Result<Vec<crate::session::NativeDisplay>> {
+    native_displays_with_mm().map(|items| items.into_iter().map(|(d, _)| d).collect())
+}
+
+pub fn native_displays_with_mm() -> anyhow::Result<Vec<(crate::session::NativeDisplay, Option<(f64, f64)>)>> {
     let snapshot = display_snapshot().map_err(|error| anyhow::anyhow!(error.to_string()))?;
     Ok(snapshot
         .displays
         .into_iter()
-        .map(|display| crate::session::NativeDisplay {
-            id: display.id,
-            x: display.bounds.left,
-            y: display.bounds.top,
-            width: display.bounds.width,
-            height: display.bounds.height,
+        .map(|display| {
+            let mm = unsafe { CGDisplayScreenSize(display.id) };
+            let physical_mm = if mm.width.is_finite()
+                && mm.height.is_finite()
+                && (50.0..=3000.0).contains(&mm.width)
+                && (50.0..=3000.0).contains(&mm.height)
+            {
+                let (mut w_mm, mut h_mm) = (mm.width.round(), mm.height.round());
+                if (display.bounds.width > display.bounds.height) != (w_mm > h_mm) {
+                    std::mem::swap(&mut w_mm, &mut h_mm);
+                }
+                Some((w_mm, h_mm))
+            } else {
+                None
+            };
+            (
+                crate::session::NativeDisplay {
+                    id: display.id,
+                    x: display.bounds.left,
+                    y: display.bounds.top,
+                    width: display.bounds.width,
+                    height: display.bounds.height,
+                },
+                physical_mm,
+            )
         })
         .collect())
 }
