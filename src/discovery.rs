@@ -40,7 +40,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(45);
 /// rejoins groups when addresses change, so while no peer is known we rotate
 /// the daemon to re-join multicast and avoid staying deaf after such an event.
 const IDLE_DAEMON_ROTATE_AFTER: Duration = Duration::from_secs(60);
-const DAEMON_RESTART_BACKOFF: Duration = Duration::from_millis(250);
+const DAEMON_RESTART_BACKOFF: Duration = Duration::from_secs(2);
 
 /// Explicit public metadata only. Do not use an OS hostname, account name, path,
 /// pairing secret, or identity public/private key as a device ID or default name.

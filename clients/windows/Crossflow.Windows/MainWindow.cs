@@ -2236,6 +2236,16 @@ internal sealed class MainWindow : Window
             primaryAction.BorderThickness = new Thickness(0);
             primaryAction.IsEnabled = !closing;
         }
+        else if (snap.State == "searching")
+        {
+            primaryAction.Visibility = Visibility.Visible;
+            primaryAction.Content = "重新搜索";
+            primaryAction.Background = theme.Brush("background");
+            primaryAction.Foreground = theme.Brush("text");
+            primaryAction.BorderBrush = theme.Brush("border");
+            primaryAction.BorderThickness = new Thickness(1);
+            primaryAction.IsEnabled = !closing;
+        }
         else if (snap.State is "error" or "stopped")
         {
             primaryAction.Visibility = Visibility.Visible;
