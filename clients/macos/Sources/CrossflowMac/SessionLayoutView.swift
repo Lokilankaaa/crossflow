@@ -11,6 +11,7 @@ struct SessionLayoutView: View {
     var localName: String = "这台 Mac"
     var deviceNames: [String: String] = [:]
     var screenNumbers: [String: Int] = [:]
+    var layoutScaleMode: String = "physical_size"
     var editable: Bool = false
     var onCommitLayout: ((SharedLayout) -> Void)? = nil
 
@@ -120,7 +121,7 @@ struct SessionLayoutView: View {
                                         Text(tileTitle)
                                             .font(.system(size: 13, weight: .semibold))
                                             .lineLimit(1)
-                                        Text("\(Int(screen.width)) × \(Int(screen.height))")
+                                        Text(screenMetricText(screen))
                                             .font(.caption2)
                                             .foregroundStyle(Theme.secondary)
                                         if focused {
@@ -136,7 +137,7 @@ struct SessionLayoutView: View {
                                         Text(tileTitle)
                                             .font(.system(size: 11.5, weight: .semibold))
                                             .lineLimit(1)
-                                        Text("\(Int(screen.width)) × \(Int(screen.height))")
+                                        Text(screenMetricText(screen))
                                             .font(.system(size: 10))
                                             .foregroundStyle(Theme.secondary)
                                     }
@@ -208,6 +209,14 @@ struct SessionLayoutView: View {
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.border, lineWidth: 1))
         .accessibilityIdentifier("session-layout")
+    }
+
+    private func screenMetricText(_ screen: SharedScreen) -> String {
+        if layoutScaleMode == "physical_size" {
+            let inches = hypot(screen.width, screen.height) / 25.4
+            return String(format: "%.1f\" · %.0f×%.0f mm", inches, screen.width, screen.height)
+        }
+        return "\(Int(screen.width)) × \(Int(screen.height))"
     }
 
     private func overlaps(_ a: SharedScreen, _ b: SharedScreen) -> Bool {

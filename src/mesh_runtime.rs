@@ -34,6 +34,32 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 pub const PEER_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
 pub const PEER_SILENCE_TIMEOUT: Duration = Duration::from_secs(18);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LayoutScaleMode {
+    #[default]
+    PhysicalSize,
+    Logical,
+    Native,
+}
+
+impl LayoutScaleMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PhysicalSize => "physical_size",
+            Self::Logical => "logical",
+            Self::Native => "native",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "logical" | "dpi" => Self::Logical,
+            "native" | "pixel" | "pixels" => Self::Native,
+            _ => Self::PhysicalSize,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MeshControl {
@@ -43,9 +69,13 @@ pub enum MeshControl {
         displays: Vec<Display>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         display_scales: Vec<f64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        display_physical_mm: Vec<Option<(f64, f64)>>,
         layout_revision: u64,
         #[serde(default)]
         layout_screens: Vec<SharedScreen>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layout_scale_mode: Option<String>,
         #[serde(default)]
         aux_port: Option<u16>,
         #[serde(default)]
@@ -56,11 +86,15 @@ pub enum MeshControl {
     LayoutSync {
         revision: u64,
         screens: Vec<SharedScreen>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layout_scale_mode: Option<String>,
     },
     DisplaysUpdate {
         displays: Vec<Display>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         display_scales: Vec<f64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        display_physical_mm: Vec<Option<(f64, f64)>>,
     },
     FocusState {
         focus_device_id: Option<String>,
@@ -88,8 +122,10 @@ pub struct HandshakedMeshPeer {
     pub platform: String,
     pub displays: Vec<Display>,
     pub display_scales: Vec<f64>,
+    pub display_physical_mm: Vec<Option<(f64, f64)>>,
     pub layout_revision: u64,
     pub layout_screens: Vec<SharedScreen>,
+    pub layout_scale_mode: Option<String>,
     pub aux_port: Option<u16>,
     pub supports_lock_control: bool,
     pub aux_follows_main_initiator: bool,
@@ -193,7 +229,7 @@ pub fn establish_mesh_peer(
     layout_screens: Vec<SharedScreen>,
     local_aux_port: Option<u16>,
 ) -> Result<HandshakedMeshPeer> {
-    establish_mesh_peer_with_scales(
+    establish_mesh_peer_with_metrics(
         stream,
         peer_addr,
         initiator,
@@ -201,6 +237,8 @@ pub fn establish_mesh_peer(
         local_name,
         local_displays,
         Vec::new(),
+        Vec::new(),
+        None,
         passphrase,
         layout_revision,
         layout_screens,
@@ -209,7 +247,7 @@ pub fn establish_mesh_peer(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn establish_mesh_peer_with_scales(
+pub fn establish_mesh_peer_with_metrics(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
     initiator: bool,
@@ -217,6 +255,8 @@ pub fn establish_mesh_peer_with_scales(
     local_name: &str,
     local_displays: Vec<Display>,
     local_display_scales: Vec<f64>,
+    local_display_physical_mm: Vec<Option<(f64, f64)>>,
+    local_layout_scale_mode: Option<String>,
     passphrase: Option<&str>,
     layout_revision: u64,
     layout_screens: Vec<SharedScreen>,
@@ -239,8 +279,10 @@ pub fn establish_mesh_peer_with_scales(
         platform: std::env::consts::OS.to_string(),
         displays: local_displays,
         display_scales: local_display_scales,
+        display_physical_mm: local_display_physical_mm,
         layout_revision,
         layout_screens,
+        layout_scale_mode: local_layout_scale_mode,
         aux_port: local_aux_port,
         supports_lock_control: true,
         aux_follows_main_initiator: true,
@@ -260,8 +302,10 @@ pub fn establish_mesh_peer_with_scales(
         platform,
         displays,
         display_scales,
+        display_physical_mm,
         layout_revision: peer_rev,
         layout_screens: peer_screens,
+        layout_scale_mode: peer_scale_mode,
         aux_port: peer_aux_port,
         supports_lock_control: peer_supports_lock,
         aux_follows_main_initiator: peer_aux_follows_main,
@@ -286,8 +330,10 @@ pub fn establish_mesh_peer_with_scales(
         platform,
         displays,
         display_scales,
+        display_physical_mm,
         layout_revision: peer_rev,
         layout_screens: peer_screens,
+        layout_scale_mode: peer_scale_mode,
         aux_port: peer_aux_port,
         supports_lock_control: peer_supports_lock,
         aux_follows_main_initiator: peer_aux_follows_main,
@@ -442,6 +488,8 @@ struct SavedMeshLayoutDisk {
     revision: u64,
     #[serde(default)]
     saved_positions: HashMap<String, (f64, f64)>,
+    #[serde(default)]
+    saved_positions_by_mode: HashMap<String, HashMap<String, (f64, f64)>>,
 }
 
 pub fn validate_mesh_screens(screens: &[SharedScreen]) -> Result<()> {
@@ -513,10 +561,20 @@ pub fn ordered_screens(screens: &[SharedScreen]) -> Vec<SharedScreen> {
         .map(|s| s.y)
         .filter(|y| y.is_finite())
         .fold(f64::INFINITY, f64::min);
+    let min_h = sorted
+        .iter()
+        .map(|s| s.height)
+        .filter(|h| h.is_finite() && *h >= 1.0)
+        .fold(f64::INFINITY, f64::min);
     let base_y = if min_y.is_finite() { min_y } else { 0.0 };
+    let row_band = if min_h.is_finite() {
+        (min_h * 0.45).clamp(60.0, 360.0)
+    } else {
+        360.0
+    };
     sorted.sort_by(|a, b| {
-        let row_a = ((a.y - base_y) / 360.0).floor() as i64;
-        let row_b = ((b.y - base_y) / 360.0).floor() as i64;
+        let row_a = ((a.y - base_y) / row_band).floor() as i64;
+        let row_b = ((b.y - base_y) / row_band).floor() as i64;
         row_a
             .cmp(&row_b)
             .then_with(|| (a.x.round() as i64).cmp(&(b.x.round() as i64)))
@@ -562,6 +620,8 @@ fn all_screens_connected(screens: &[SharedScreen]) -> bool {
 pub struct MeshLayoutBook {
     revision: u64,
     saved_positions: HashMap<String, (f64, f64)>,
+    saved_positions_by_mode: HashMap<String, HashMap<String, (f64, f64)>>,
+    active_mode: LayoutScaleMode,
     active_screens: Vec<SharedScreen>,
 }
 
@@ -571,17 +631,29 @@ impl MeshLayoutBook {
             .ok()
             .and_then(|b| serde_json::from_slice::<SavedMeshLayoutDisk>(&b).ok())
             .unwrap_or_default();
+        let mut by_mode = disk.saved_positions_by_mode;
+        if !disk.saved_positions.is_empty() && !by_mode.contains_key("native") {
+            by_mode.insert("native".into(), disk.saved_positions.clone());
+        }
         Self {
             revision: disk.revision.max(1),
             saved_positions: disk.saved_positions,
+            saved_positions_by_mode: by_mode,
+            active_mode: LayoutScaleMode::Native,
             active_screens: Vec::new(),
         }
     }
 
     pub fn save(&self, path: &Path) {
+        let mut by_mode = self.saved_positions_by_mode.clone();
+        by_mode.insert(
+            self.active_mode.as_str().into(),
+            self.saved_positions.clone(),
+        );
         let disk = SavedMeshLayoutDisk {
             revision: self.revision,
             saved_positions: self.saved_positions.clone(),
+            saved_positions_by_mode: by_mode,
         };
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
@@ -610,6 +682,26 @@ impl MeshLayoutBook {
             screens: self.active_screens.clone(),
         })
     }
+
+    pub fn set_mode(&mut self, mode: LayoutScaleMode) {
+        if self.active_mode == mode {
+            return;
+        }
+        self.saved_positions_by_mode.insert(
+            self.active_mode.as_str().into(),
+            std::mem::take(&mut self.saved_positions),
+        );
+        self.active_mode = mode;
+        self.saved_positions = self
+            .saved_positions_by_mode
+            .get(mode.as_str())
+            .cloned()
+            .unwrap_or_default();
+    }
+
+    pub fn bump_revision(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
 }
 
 fn normalize_display_scale(scale: Option<f64>) -> f64 {
@@ -631,20 +723,66 @@ pub fn compute_logical_device_rects(
     displays: &[Display],
     scales: &[f64],
 ) -> Vec<(f64, f64, f64, f64)> {
+    compute_device_layout_rects(displays, scales, &[], LayoutScaleMode::Logical)
+}
+
+/// Convert a single device's physical monitor rectangles into layout rectangles
+/// `(x, y, width, height)` normalized to `(0, 0)` origin according to `mode`:
+/// - `PhysicalSize`: real-world monitor dimensions in millimeters (from EDID),
+///   falling back to ~96 DPI logical mm when EDID physical size is unavailable.
+/// - `Logical`: DPI-scaled logical resolution (`physical / scale`).
+/// - `Native`: untouched OS display coordinates (`Display.width x Display.height`).
+/// `Binding::native` always keeps the untouched OS coordinates for input routing.
+pub fn compute_device_layout_rects(
+    displays: &[Display],
+    scales: &[f64],
+    physical_mm: &[Option<(f64, f64)>],
+    mode: LayoutScaleMode,
+) -> Vec<(f64, f64, f64, f64)> {
     if displays.is_empty() {
         return Vec::new();
     }
+    if mode == LayoutScaleMode::Native {
+        let min_x = displays.iter().map(|d| d.x).fold(f64::INFINITY, f64::min);
+        let min_y = displays.iter().map(|d| d.y).fold(f64::INFINITY, f64::min);
+        return displays
+            .iter()
+            .map(|d| (d.x - min_x, d.y - min_y, d.width, d.height))
+            .collect();
+    }
+
     let norm_scales: Vec<f64> = (0..displays.len())
         .map(|i| normalize_display_scale(scales.get(i).copied()))
         .collect();
     let dims: Vec<(f64, f64)> = displays
         .iter()
-        .zip(&norm_scales)
-        .map(|(d, &s)| {
-            if (s - 1.0).abs() < 1e-6 {
-                (d.width, d.height)
-            } else {
-                ((d.width / s).round().max(1.0), (d.height / s).round().max(1.0))
+        .enumerate()
+        .map(|(i, d)| {
+            let s = norm_scales[i];
+            match mode {
+                LayoutScaleMode::Native => (d.width, d.height),
+                LayoutScaleMode::Logical => {
+                    if (s - 1.0).abs() < 1e-6 {
+                        (d.width, d.height)
+                    } else {
+                        ((d.width / s).round().max(1.0), (d.height / s).round().max(1.0))
+                    }
+                }
+                LayoutScaleMode::PhysicalSize => {
+                    if let Some(Some((w_mm, h_mm))) = physical_mm.get(i)
+                        && w_mm.is_finite()
+                        && h_mm.is_finite()
+                        && (50.0..=3000.0).contains(w_mm)
+                        && (50.0..=3000.0).contains(h_mm)
+                    {
+                        (w_mm.round().max(1.0), h_mm.round().max(1.0))
+                    } else {
+                        // Fallback (~96 logical DPI = 3.78 px/mm) when EDID size is missing
+                        let lw = d.width / s;
+                        let lh = d.height / s;
+                        ((lw / 3.78).round().max(50.0), (lh / 3.78).round().max(50.0))
+                    }
+                }
             }
         })
         .collect();
@@ -654,7 +792,8 @@ pub fn compute_logical_device_rects(
     }
 
     let first_scale = norm_scales[0];
-    let uniform_scale = norm_scales.iter().all(|&s| (s - first_scale).abs() < 1e-6);
+    let uniform_scale =
+        mode == LayoutScaleMode::Logical && norm_scales.iter().all(|&s| (s - first_scale).abs() < 1e-6);
     if uniform_scale {
         let min_x = displays.iter().map(|d| d.x).fold(f64::INFINITY, f64::min);
         let min_y = displays.iter().map(|d| d.y).fold(f64::INFINITY, f64::min);
@@ -681,8 +820,8 @@ pub fn compute_logical_device_rects(
         }
     }
 
-    // Mixed-DPI multi-monitor placement: start from the primary (or leftmost) monitor
-    // and snap each touching monitor flush onto its neighbor's logical edge.
+    // Multi-monitor placement: start from the primary (or leftmost) monitor
+    // and snap each touching monitor flush onto its neighbor's logical/physical edge.
     let root = displays
         .iter()
         .position(|d| d.x.abs() < 1e-6 && d.y.abs() < 1e-6)
@@ -763,9 +902,14 @@ pub fn compute_logical_device_rects(
     out
 }
 
-/// Produce UI-friendly logical `Display` copies for local preview before peers connect.
-pub fn logical_displays_for_ui(displays: &[Display], scales: &[f64]) -> Vec<Display> {
-    let rects = compute_logical_device_rects(displays, scales);
+/// Produce UI-friendly `Display` copies for local preview before peers connect.
+pub fn displays_for_ui_mode(
+    displays: &[Display],
+    scales: &[f64],
+    physical_mm: &[Option<(f64, f64)>],
+    mode: LayoutScaleMode,
+) -> Vec<Display> {
+    let rects = compute_device_layout_rects(displays, scales, physical_mm, mode);
     displays
         .iter()
         .zip(rects)
@@ -780,6 +924,53 @@ pub fn logical_displays_for_ui(displays: &[Display], scales: &[f64]) -> Vec<Disp
         .collect()
 }
 
+/// Compute per-screen `(mx, my)` multipliers so cursor speed on every remote screen
+/// stays 100% invariant regardless of whether the layout uses millimeters (`PhysicalSize`),
+/// DPI-scaled logical coordinates (`Logical`), or raw pixels (`Native`).
+pub fn compute_screen_motion_scales(
+    runtime: &RuntimeLayout,
+    mode: LayoutScaleMode,
+    local_device_id: &str,
+    local_displays: &[Display],
+    local_scales: &[f64],
+    remote_displays: &BTreeMap<String, Vec<Display>>,
+    remote_scales: &BTreeMap<String, Vec<f64>>,
+) -> HashMap<String, (f64, f64)> {
+    let mut dpi_by_screen: HashMap<String, f64> = HashMap::new();
+    for (i, d) in local_displays.iter().enumerate() {
+        dpi_by_screen.insert(
+            canonical_screen_id(local_device_id, d.wire_id),
+            normalize_display_scale(local_scales.get(i).copied()),
+        );
+    }
+    for (peer_id, displays) in remote_displays {
+        let scales = remote_scales.get(peer_id).map(Vec::as_slice).unwrap_or(&[]);
+        for (i, d) in displays.iter().enumerate() {
+            dpi_by_screen.insert(
+                canonical_screen_id(peer_id, d.wire_id),
+                normalize_display_scale(scales.get(i).copied()),
+            );
+        }
+    }
+
+    let mut out = HashMap::with_capacity(runtime.bindings.len());
+    for b in &runtime.bindings {
+        let Ok(s) = runtime.screen(&b.screen_id) else {
+            continue;
+        };
+        let dpi = dpi_by_screen.get(&b.screen_id).copied().unwrap_or(1.0);
+        let (ref_w, ref_h) = match mode {
+            LayoutScaleMode::Native => (b.native.width.max(1.0), b.native.height.max(1.0)),
+            LayoutScaleMode::Logical | LayoutScaleMode::PhysicalSize => (
+                (b.native.width / dpi).max(1.0),
+                (b.native.height / dpi).max(1.0),
+            ),
+        };
+        out.insert(b.screen_id.clone(), (s.width / ref_w, s.height / ref_h));
+    }
+    out
+}
+
 impl MeshLayoutBook {
     pub fn rebuild(
         &mut self,
@@ -787,13 +978,17 @@ impl MeshLayoutBook {
         local_displays: &[Display],
         remote_peers: &BTreeMap<String, Vec<Display>>,
     ) -> Result<RuntimeLayout> {
-        let empty_remote_scales = BTreeMap::new();
-        self.rebuild_with_scales(
+        let empty_scales = BTreeMap::new();
+        let empty_mm = BTreeMap::new();
+        self.rebuild_with_metrics(
             local_device_id,
             local_displays,
             &[],
+            &[],
             remote_peers,
-            &empty_remote_scales,
+            &empty_scales,
+            &empty_mm,
+            LayoutScaleMode::Native,
         )
     }
 
@@ -805,25 +1000,52 @@ impl MeshLayoutBook {
         remote_peers: &BTreeMap<String, Vec<Display>>,
         remote_scales: &BTreeMap<String, Vec<f64>>,
     ) -> Result<RuntimeLayout> {
-        let mut device_groups: Vec<(&str, &[Display], &[f64])> =
+        let empty_mm = BTreeMap::new();
+        self.rebuild_with_metrics(
+            local_device_id,
+            local_displays,
+            local_scales,
+            &[],
+            remote_peers,
+            remote_scales,
+            &empty_mm,
+            LayoutScaleMode::Logical,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rebuild_with_metrics(
+        &mut self,
+        local_device_id: &str,
+        local_displays: &[Display],
+        local_scales: &[f64],
+        local_mm: &[Option<(f64, f64)>],
+        remote_peers: &BTreeMap<String, Vec<Display>>,
+        remote_scales: &BTreeMap<String, Vec<f64>>,
+        remote_mm: &BTreeMap<String, Vec<Option<(f64, f64)>>>,
+        mode: LayoutScaleMode,
+    ) -> Result<RuntimeLayout> {
+        self.set_mode(mode);
+        let mut device_groups: Vec<(&str, &[Display], &[f64], &[Option<(f64, f64)>])> =
             Vec::with_capacity(1 + remote_peers.len());
-        device_groups.push((local_device_id, local_displays, local_scales));
+        device_groups.push((local_device_id, local_displays, local_scales, local_mm));
         for (peer_id, displays) in remote_peers {
             let scales = remote_scales
                 .get(peer_id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            device_groups.push((peer_id.as_str(), displays.as_slice(), scales));
+            let mm = remote_mm.get(peer_id).map(Vec::as_slice).unwrap_or(&[]);
+            device_groups.push((peer_id.as_str(), displays.as_slice(), scales, mm));
         }
 
         let mut placed: Vec<SharedScreen> = Vec::new();
         let mut bindings: Vec<Binding> = Vec::new();
 
-        for &(dev_id, displays, scales) in &device_groups {
+        for &(dev_id, displays, scales, mm) in &device_groups {
             if displays.is_empty() {
                 continue;
             }
-            let logical = compute_logical_device_rects(displays, scales);
+            let logical = compute_device_layout_rects(displays, scales, mm, mode);
             // 1. Try placing all of this device's monitors at their remembered positions.
             let all_saved = displays
                 .iter()
@@ -916,11 +1138,11 @@ impl MeshLayoutBook {
         if !all_screens_connected(&placed) {
             let mut resnapped: Vec<SharedScreen> = Vec::with_capacity(placed.len());
             let mut resnapped_bindings: Vec<Binding> = Vec::with_capacity(bindings.len());
-            for &(dev_id, displays, scales) in &device_groups {
+            for &(dev_id, displays, scales, mm) in &device_groups {
                 if displays.is_empty() {
                     continue;
                 }
-                let logical = compute_logical_device_rects(displays, scales);
+                let logical = compute_device_layout_rects(displays, scales, mm, mode);
                 let anchor_x = resnapped
                     .iter()
                     .map(|s| s.x + s.width)
@@ -991,37 +1213,49 @@ impl MeshLayoutBook {
         remote_peers: &BTreeMap<String, Vec<Display>>,
     ) -> Result<RuntimeLayout> {
         let empty = BTreeMap::new();
-        self.apply_user_layout_with_scales(
+        let empty_mm = BTreeMap::new();
+        self.apply_user_layout_with_metrics(
             screens,
             local_device_id,
             local_displays,
             &[],
+            &[],
             remote_peers,
             &empty,
+            &empty_mm,
+            LayoutScaleMode::Native,
         )
     }
 
-    pub fn apply_user_layout_with_scales(
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_user_layout_with_metrics(
         &mut self,
         screens: &[SharedScreen],
         local_device_id: &str,
         local_displays: &[Display],
         local_scales: &[f64],
+        local_mm: &[Option<(f64, f64)>],
         remote_peers: &BTreeMap<String, Vec<Display>>,
         remote_scales: &BTreeMap<String, Vec<f64>>,
+        remote_mm: &BTreeMap<String, Vec<Option<(f64, f64)>>>,
+        mode: LayoutScaleMode,
     ) -> Result<RuntimeLayout> {
+        self.set_mode(mode);
         validate_mesh_screens(screens)?;
         for s in screens {
             self.saved_positions
                 .insert(pos_key(&s.device_id, &s.native_id), (s.x, s.y));
         }
         self.revision = self.revision.saturating_add(1);
-        self.rebuild_with_scales(
+        self.rebuild_with_metrics(
             local_device_id,
             local_displays,
             local_scales,
+            local_mm,
             remote_peers,
             remote_scales,
+            remote_mm,
+            mode,
         )
     }
 
@@ -1037,28 +1271,36 @@ impl MeshLayoutBook {
         remote_peers: &BTreeMap<String, Vec<Display>>,
     ) -> Result<Option<RuntimeLayout>> {
         let empty = BTreeMap::new();
-        self.merge_remote_layout_with_scales(
+        let empty_mm = BTreeMap::new();
+        self.merge_remote_layout_with_metrics(
             remote_revision,
             remote_screens,
             local_device_id,
             local_displays,
             &[],
+            &[],
             remote_peers,
             &empty,
+            &empty_mm,
+            LayoutScaleMode::Native,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn merge_remote_layout_with_scales(
+    pub fn merge_remote_layout_with_metrics(
         &mut self,
         remote_revision: u64,
         remote_screens: &[SharedScreen],
         local_device_id: &str,
         local_displays: &[Display],
         local_scales: &[f64],
+        local_mm: &[Option<(f64, f64)>],
         remote_peers: &BTreeMap<String, Vec<Display>>,
         remote_scales: &BTreeMap<String, Vec<f64>>,
+        remote_mm: &BTreeMap<String, Vec<Option<(f64, f64)>>>,
+        mode: LayoutScaleMode,
     ) -> Result<Option<RuntimeLayout>> {
+        self.set_mode(mode);
         if remote_revision < self.revision || remote_screens.is_empty() {
             return Ok(None);
         }
@@ -1077,12 +1319,15 @@ impl MeshLayoutBook {
             if !learned {
                 return Ok(None);
             }
-            return Ok(Some(self.rebuild_with_scales(
+            return Ok(Some(self.rebuild_with_metrics(
                 local_device_id,
                 local_displays,
                 local_scales,
+                local_mm,
                 remote_peers,
                 remote_scales,
+                remote_mm,
+                mode,
             )?));
         }
         for s in remote_screens {
@@ -1090,12 +1335,15 @@ impl MeshLayoutBook {
                 .insert(pos_key(&s.device_id, &s.native_id), (s.x, s.y));
         }
         self.revision = remote_revision;
-        Ok(Some(self.rebuild_with_scales(
+        Ok(Some(self.rebuild_with_metrics(
             local_device_id,
             local_displays,
             local_scales,
+            local_mm,
             remote_peers,
             remote_scales,
+            remote_mm,
+            mode,
         )?))
     }
 }
@@ -1156,6 +1404,8 @@ mod tests {
         let mut book = MeshLayoutBook {
             revision: 1,
             saved_positions: HashMap::new(),
+            saved_positions_by_mode: HashMap::new(),
+            active_mode: LayoutScaleMode::Native,
             active_screens: Vec::new(),
         };
         let _initial = book.rebuild(&win1, &local_displays, &remotes).unwrap();
@@ -1353,6 +1603,7 @@ mod tests {
             .queue_control(&MeshControl::LayoutSync {
                 revision: 5,
                 screens: updated_screens.clone(),
+                layout_scale_mode: None,
             })
             .unwrap();
         peer_b.conn.flush().unwrap();
@@ -1363,7 +1614,12 @@ mod tests {
         while !got_on_a && Instant::now() < deadline {
             for p in &mut a_peers {
                 for pkt in p.conn.pump().unwrap() {
-                    if let MeshPacket::Control(MeshControl::LayoutSync { revision, screens }) = pkt {
+                    if let MeshPacket::Control(MeshControl::LayoutSync {
+                        revision,
+                        screens,
+                        ..
+                    }) = pkt
+                    {
                         assert_eq!(revision, 5);
                         assert_eq!(screens.len(), 3);
                         got_on_a = true;
@@ -1381,6 +1637,7 @@ mod tests {
                     .queue_control(&MeshControl::LayoutSync {
                         revision: 5,
                         screens: updated_screens.clone(),
+                        layout_scale_mode: None,
                     })
                     .unwrap();
                 p.conn.flush().unwrap();
@@ -1390,7 +1647,12 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while !got_on_c && Instant::now() < deadline {
             for pkt in peer_c.conn.pump().unwrap() {
-                if let MeshPacket::Control(MeshControl::LayoutSync { revision, screens }) = pkt {
+                if let MeshPacket::Control(MeshControl::LayoutSync {
+                    revision,
+                    screens,
+                    ..
+                }) = pkt
+                {
                     assert_eq!(revision, 5);
                     assert_eq!(screens.len(), 3);
                     got_on_c = true;
@@ -1538,6 +1800,8 @@ mod tests {
         let mut book = MeshLayoutBook {
             revision: 1,
             saved_positions: HashMap::new(),
+            saved_positions_by_mode: HashMap::new(),
+            active_mode: LayoutScaleMode::Native,
             active_screens: Vec::new(),
         };
 
@@ -1563,15 +1827,18 @@ mod tests {
         let ctrl = MeshControl::DisplaysUpdate {
             displays: local_port.clone(),
             display_scales: vec![2.0],
+            display_physical_mm: vec![Some((336.0, 597.0))],
         };
         let encoded = encode_control_plaintext(&ctrl).unwrap();
         match decode_packet(&encoded).unwrap() {
             MeshPacket::Control(MeshControl::DisplaysUpdate {
                 displays,
                 display_scales,
+                display_physical_mm,
             }) => {
                 assert_eq!(displays, local_port);
                 assert_eq!(display_scales, vec![2.0]);
+                assert_eq!(display_physical_mm, vec![Some((336.0, 597.0))]);
             }
             other => panic!("expected DisplaysUpdate, got {other:?}"),
         }
@@ -1594,6 +1861,8 @@ mod tests {
         let mut book = MeshLayoutBook {
             revision: 1,
             saved_positions: HashMap::new(),
+            saved_positions_by_mode: HashMap::new(),
+            active_mode: LayoutScaleMode::Native,
             active_screens: Vec::new(),
         };
         // Vertical 3-device chain: Win1 (y=0..2160) -> Mac (y=2160..3116) -> Win2 (y=3116..4196)
@@ -1662,6 +1931,8 @@ mod tests {
         let mut book = MeshLayoutBook {
             revision: 1,
             saved_positions: HashMap::new(),
+            saved_positions_by_mode: HashMap::new(),
+            active_mode: LayoutScaleMode::Native,
             active_screens: Vec::new(),
         };
         let rt = book
@@ -1704,5 +1975,90 @@ mod tests {
         let rects = compute_logical_device_rects(&displays, &scales);
         assert_eq!(rects[0], (0., 0., 1650., 1100.));
         assert_eq!(rects[1], (1650., 0., 1920., 1080.));
+    }
+
+    #[test]
+    fn physical_size_mode_uses_real_millimeters_and_preserves_partial_bottom_edge_crossing() {
+        let win = "a".repeat(64);
+        let mac = "b".repeat(64);
+        // 27" 4K monitor (596x335 mm) + 13.6" MacBook Air (294x191 mm) centered underneath
+        let d_win = vec![disp("WIN-27", 1, 0., 0., 3840., 2160.)];
+        let s_win = vec![2.0];
+        let mm_win = vec![Some((596.0, 335.0))];
+        let d_mac = vec![disp("MAC-13", 2, 0., 0., 1470., 956.)];
+        let mut remotes = BTreeMap::new();
+        remotes.insert(mac.clone(), d_mac);
+        let mut remote_scales = BTreeMap::new();
+        remote_scales.insert(mac.clone(), vec![1.0]);
+        let mut remote_mm = BTreeMap::new();
+        remote_mm.insert(mac.clone(), vec![Some((294.0, 191.0))]);
+
+        let mut book = MeshLayoutBook {
+            revision: 1,
+            saved_positions: HashMap::new(),
+            saved_positions_by_mode: HashMap::new(),
+            active_mode: LayoutScaleMode::PhysicalSize,
+            active_screens: Vec::new(),
+        };
+        let centered_mac = vec![
+            SharedScreen {
+                id: canonical_screen_id(&win, 1),
+                device_id: win.clone(),
+                native_id: "WIN-27".into(),
+                x: 0.,
+                y: 0.,
+                width: 596.,
+                height: 335.,
+            },
+            SharedScreen {
+                id: canonical_screen_id(&mac, 2),
+                device_id: mac.clone(),
+                native_id: "MAC-13".into(),
+                x: 151.,
+                y: 335.,
+                width: 294.,
+                height: 191.,
+            },
+        ];
+        let rt = book
+            .apply_user_layout_with_metrics(
+                &centered_mac,
+                &win,
+                &d_win,
+                &s_win,
+                &mm_win,
+                &remotes,
+                &remote_scales,
+                &remote_mm,
+                LayoutScaleMode::PhysicalSize,
+            )
+            .unwrap();
+
+        // Far-left bottom edge of 27" monitor (x=200px -> ~31mm < 151mm) MUST NOT cross!
+        assert!(
+            rt.local_exit(Point { x: 200., y: 2159. }, 0., 10.)
+                .unwrap()
+                .is_none()
+        );
+        // Center bottom edge of 27" monitor (x=1920px -> 298mm inside 151..445mm) MUST cross into Mac!
+        let crossed = rt
+            .local_exit(Point { x: 1920., y: 2159. }, 0., 10.)
+            .unwrap()
+            .expect("centered span must cross into MacBook below");
+        assert_eq!(crossed.screen_id, canonical_screen_id(&mac, 2));
+
+        // Motion scale keeps MacBook cursor speed invariant (294 / 1470 = 0.2)
+        let motion = compute_screen_motion_scales(
+            &rt,
+            LayoutScaleMode::PhysicalSize,
+            &win,
+            &d_win,
+            &s_win,
+            &remotes,
+            &remote_scales,
+        );
+        let (mx, my) = motion[&canonical_screen_id(&mac, 2)];
+        assert!((mx - 294.0 / 1470.0).abs() < 1e-6);
+        assert!((my - 191.0 / 956.0).abs() < 1e-6);
     }
 }

@@ -83,6 +83,7 @@ pub struct RoutedInput {
     last_local_native: Option<Point>,
     expected_queue_epoch: u64,
     peer_profiles: HashMap<String, PeerInputProfile>,
+    screen_motion_scales: HashMap<String, (f64, f64)>,
     scroll_rem_x: f64,
     scroll_rem_y: f64,
     scroll_rem_device: Option<String>,
@@ -102,10 +103,21 @@ impl RoutedInput {
             last_local_native: None,
             expected_queue_epoch: 0,
             peer_profiles: HashMap::new(),
+            screen_motion_scales: HashMap::new(),
             scroll_rem_x: 0.0,
             scroll_rem_y: 0.0,
             scroll_rem_device: None,
         })
+    }
+    pub fn set_screen_motion_scales(&mut self, scales: HashMap<String, (f64, f64)>) {
+        self.screen_motion_scales = scales;
+    }
+    fn motion_scale_for_screen(&self, screen_id: &str) -> (f64, f64) {
+        self.screen_motion_scales
+            .get(screen_id)
+            .copied()
+            .filter(|(mx, my)| mx.is_finite() && my.is_finite() && *mx > 0.0 && *my > 0.0)
+            .unwrap_or((1.0, 1.0))
     }
     pub fn set_peer_profiles(&mut self, profiles: HashMap<String, PeerInputProfile>) {
         self.peer_profiles = profiles
@@ -313,7 +325,8 @@ impl RoutedInput {
         let next = if let Some(f) = &self.focus {
             let current_dev = self.config.screen(&f.screen_id)?.device_id.as_str();
             let scale = self.profile_for_device(current_dev).cursor_speed;
-            let (sdx, sdy) = (dx * scale, dy * scale);
+            let (mx, my) = self.motion_scale_for_screen(&f.screen_id);
+            let (sdx, sdy) = (dx * scale * mx, dy * scale * my);
             let candidate = self.config.advance(f, sdx, sdy)?;
             if self.edge_locked {
                 let next_dev = self.config.screen(&candidate.screen_id)?.device_id.as_str();

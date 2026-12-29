@@ -118,6 +118,7 @@ internal sealed record PeerMeshSnapshot(
     bool ClipboardSync,
     bool InputStateSync,
     bool TakeForegroundOnRemote,
+    string LayoutScaleMode,
     bool ScreenLocked,
     bool ServiceModeInstalled,
     bool ServiceModeActive,
@@ -145,7 +146,7 @@ internal sealed record PeerMeshSnapshot(
     long Generation)
 {
     internal static PeerMeshSnapshot Initial => new(
-        "idle", null, null, "open", false, false, true, true, false, false, false, false, HotkeyConfigInfo.Defaults, "auto", null, null, [], [], [],
+        "idle", null, null, "open", false, false, true, true, false, "physical_size", false, false, false, HotkeyConfigInfo.Defaults, "auto", null, null, [], [], [],
         false, null, null, null, null, null, null,
         [], [], null, [], null, null, false, 0);
 }
@@ -325,6 +326,8 @@ internal sealed class PeerMeshController
         SendCommandAsync(new { op = "set_input_state_sync", enabled });
     internal Task SetTakeForegroundOnRemoteAsync(bool enabled) =>
         SendCommandAsync(new { op = "set_take_foreground_on_remote", enabled });
+    internal Task SetLayoutScaleModeAsync(string mode) =>
+        SendCommandAsync(new { op = "set_layout_scale_mode", mode });
     internal Task SetHotkeysAsync(HotkeyConfigInfo hotkeys) =>
         SendCommandAsync(new { op = "set_hotkeys", hotkeys });
     internal Task SetHotkeySuspendedAsync(bool suspended) =>
@@ -427,6 +430,7 @@ internal sealed class PeerMeshController
                             parsed.ClipboardSync,
                             parsed.InputStateSync,
                             parsed.TakeForegroundOnRemote,
+                            parsed.LayoutScaleMode ?? "physical_size",
                             parsed.ScreenLocked,
                             parsed.ServiceModeInstalled,
                             parsed.ServiceModeActive,
@@ -524,6 +528,7 @@ internal sealed class PeerMeshController
         [JsonPropertyName("clipboard_sync")] public bool ClipboardSync { get; set; } = true;
         [JsonPropertyName("input_state_sync")] public bool InputStateSync { get; set; } = true;
         [JsonPropertyName("take_foreground_on_remote")] public bool TakeForegroundOnRemote { get; set; }
+        [JsonPropertyName("layout_scale_mode")] public string? LayoutScaleMode { get; set; }
         [JsonPropertyName("screen_locked")] public bool ScreenLocked { get; set; }
         [JsonPropertyName("service_mode_installed")] public bool ServiceModeInstalled { get; set; }
         [JsonPropertyName("service_mode_active")] public bool ServiceModeActive { get; set; }

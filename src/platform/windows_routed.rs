@@ -25,7 +25,10 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW},
+    Graphics::Gdi::{
+        CreateDCW, DeleteDC, EnumDisplayMonitors, GetDeviceCaps, GetMonitorInfoW, HDC, HMONITOR,
+        HORZSIZE, MONITORINFOEXW, VERTSIZE,
+    },
     System::{
         LibraryLoader::GetModuleHandleW,
         RemoteDesktop::{
@@ -69,6 +72,7 @@ pub struct NativeDisplay {
     pub width: f64,
     pub height: f64,
     pub scale: f64,
+    pub physical_mm: Option<(f64, f64)>,
 }
 
 pub fn cursor_position() -> Result<(f64, f64), String> {
@@ -218,6 +222,24 @@ pub fn displays() -> Result<Vec<NativeDisplay>, String> {
             } else {
                 1.0
             };
+            let physical_mm = unsafe {
+                let dc = CreateDCW(null(), info.szDevice.as_ptr(), null(), null());
+                if dc.is_null() {
+                    None
+                } else {
+                    let mut w_mm = GetDeviceCaps(dc, HORZSIZE as i32);
+                    let mut h_mm = GetDeviceCaps(dc, VERTSIZE as i32);
+                    DeleteDC(dc);
+                    if (50..=3000).contains(&w_mm) && (50..=3000).contains(&h_mm) {
+                        if (width > height) != (w_mm > h_mm) {
+                            std::mem::swap(&mut w_mm, &mut h_mm);
+                        }
+                        Some((f64::from(w_mm), f64::from(h_mm)))
+                    } else {
+                        None
+                    }
+                }
+            };
             state.items.push(NativeDisplay {
                 id,
                 x: f64::from(bounds.left),
@@ -225,6 +247,7 @@ pub fn displays() -> Result<Vec<NativeDisplay>, String> {
                 width: width as f64,
                 height: height as f64,
                 scale,
+                physical_mm,
             });
             Ok(())
         }));

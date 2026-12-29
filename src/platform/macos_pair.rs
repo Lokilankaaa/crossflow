@@ -26,24 +26,28 @@ pub fn platform() -> Platform {
     }
 }
 
-pub fn inventory_with_scales() -> Result<(Vec<Display>, Vec<f64>)> {
-    let displays = inventory()?;
-    let scales = vec![1.0; displays.len()];
-    Ok((displays, scales))
-}
-
-fn inventory() -> Result<Vec<Display>> {
-    Ok(macos::native_displays()?
-        .into_iter()
-        .map(|display| Display {
+pub fn inventory_with_metrics() -> Result<(Vec<Display>, Vec<f64>, Vec<Option<(f64, f64)>>)> {
+    let items = macos::native_displays_with_mm()?;
+    let mut displays = Vec::with_capacity(items.len());
+    let mut scales = Vec::with_capacity(items.len());
+    let mut physical_mm = Vec::with_capacity(items.len());
+    for (display, mm) in items {
+        displays.push(Display {
             native_id: display.id.to_string(),
             wire_id: display.id,
             x: display.x,
             y: display.y,
             width: display.width,
             height: display.height,
-        })
-        .collect())
+        });
+        scales.push(1.0);
+        physical_mm.push(mm);
+    }
+    Ok((displays, scales, physical_mm))
+}
+
+fn inventory() -> Result<Vec<Display>> {
+    inventory_with_metrics().map(|(displays, _, _)| displays)
 }
 
 fn start(source: SharedSource, log: Log) -> Result<Box<dyn Capture + Send>> {
