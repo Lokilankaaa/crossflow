@@ -25,20 +25,29 @@ fn is_uipi_access_denied(error: &str) -> bool {
 }
 
 pub fn inventory() -> Result<Vec<crate::pair_wire::Display>> {
-    windows::displays()
-        .map_err(anyhow::Error::msg)?
-        .into_iter()
-        .map(|display| {
-            Ok(crate::pair_wire::Display {
-                wire_id: windows::receiver_display_id(&display.id)?,
-                native_id: display.id,
-                x: display.x,
-                y: display.y,
-                width: display.width,
-                height: display.height,
-            })
-        })
-        .collect()
+    inventory_with_scales().map(|(displays, _)| displays)
+}
+
+pub fn inventory_with_scales() -> Result<(Vec<crate::pair_wire::Display>, Vec<f64>)> {
+    let native = windows::displays().map_err(anyhow::Error::msg)?;
+    let mut displays = Vec::with_capacity(native.len());
+    let mut scales = Vec::with_capacity(native.len());
+    for display in native {
+        displays.push(crate::pair_wire::Display {
+            wire_id: windows::receiver_display_id(&display.id)?,
+            native_id: display.id,
+            x: display.x,
+            y: display.y,
+            width: display.width,
+            height: display.height,
+        });
+        scales.push(if display.scale.is_finite() && (0.5..=8.0).contains(&display.scale) {
+            display.scale
+        } else {
+            1.0
+        });
+    }
+    Ok((displays, scales))
 }
 
 pub fn platform() -> crate::pair_native::Platform {

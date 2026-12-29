@@ -20,8 +20,9 @@ use crate::{
     injection_worker::WorkerProxy,
     mesh_runtime::{
         HandshakedMeshPeer, MeshControl, MeshLayoutBook, MeshPacket, MeshPeerConn,
-        PEER_KEEPALIVE_INTERVAL, PEER_SILENCE_TIMEOUT, canonical_screen_id, establish_mesh_peer,
-        is_passphrase_mismatch_error, ordered_screens, preferred_initiator,
+        PEER_KEEPALIVE_INTERVAL, PEER_SILENCE_TIMEOUT, canonical_screen_id,
+        establish_mesh_peer_with_scales, is_passphrase_mismatch_error, logical_displays_for_ui,
+        ordered_screens, preferred_initiator,
     },
     metrics::{Log, LogWriter},
     pair_native::{Capture, Platform, Shortcut},
@@ -1066,6 +1067,7 @@ struct ActiveMeshPeer {
     initiator: bool,
     active_channel_label: Option<String>,
     displays: Vec<Display>,
+    display_scales: Vec<f64>,
     conn: MeshPeerConn,
     aux: AuxSession,
     supports_lock_control: bool,
@@ -1180,10 +1182,36 @@ fn apply_inbound_frame(sink: &mut WorkerProxy, frame: &Frame) -> Result<()> {
     Ok(())
 }
 
+fn local_inventory_with_scales(platform: &Platform) -> Result<(Vec<Display>, Vec<f64>)> {
+    #[cfg(windows)]
+    {
+        let _ = platform;
+        crate::pair_native::windows::inventory_with_scales()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = platform;
+        crate::pair_native::macos::inventory_with_scales()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let displays = (platform.inventory)()?;
+        let scales = vec![1.0; displays.len()];
+        Ok((displays, scales))
+    }
+}
+
 fn remote_display_map(peers: &BTreeMap<String, ActiveMeshPeer>) -> BTreeMap<String, Vec<Display>> {
     peers
         .iter()
         .map(|(id, p)| (id.clone(), p.displays.clone()))
+        .collect()
+}
+
+fn remote_scale_map(peers: &BTreeMap<String, ActiveMeshPeer>) -> BTreeMap<String, Vec<f64>> {
+    peers
+        .iter()
+        .map(|(id, p)| (id.clone(), p.display_scales.clone()))
         .collect()
 }
 
@@ -1206,9 +1234,14 @@ fn broadcast_layout_sync(
     }
 }
 
-fn broadcast_displays_update(peers: &mut BTreeMap<String, ActiveMeshPeer>, displays: &[Display]) {
+fn broadcast_displays_update(
+    peers: &mut BTreeMap<String, ActiveMeshPeer>,
+    displays: &[Display],
+    display_scales: &[f64],
+) {
     let ctrl = MeshControl::DisplaysUpdate {
         displays: displays.to_vec(),
+        display_scales: display_scales.to_vec(),
     };
     for peer in peers.values_mut() {
         let _ = peer.conn.queue_control(&ctrl);
@@ -1578,7 +1611,8 @@ pub fn run(
                 compatible_protocol: u16::from(crate::protocol::WIRE_VERSION),
             })?;
 
-            let mut local_displays = (platform.inventory)().unwrap_or_default();
+            let (mut local_displays, mut local_display_scales) =
+                local_inventory_with_scales(&platform).unwrap_or_default();
             let mut last_display_refresh = Instant::now();
             let (hs_tx, hs_rx) = mpsc::channel::<HandshakeMsg>();
             let mut in_flight_dials: HashSet<String> = HashSet::new();
@@ -1707,9 +1741,9 @@ pub fn run(
                         .is_some_and(|io| io.sink.is_service_backed())
                         && !local_desktop_accepts_user_capture();
                     if !service_locked_desktop
-                        && let Ok(inv) = (platform.inventory)()
+                        && let Ok((inv, inv_scales)) = local_inventory_with_scales(&platform)
                         && !inv.is_empty()
-                        && inv != local_displays
+                        && (inv != local_displays || inv_scales != local_display_scales)
                     {
                         log.write(
                             "mesh_local_displays_changed",
@@ -1719,11 +1753,16 @@ pub fn run(
                             }),
                         );
                         local_displays = inv;
+                        local_display_scales = inv_scales;
                         local_displays_changed = true;
                         screen_numbers_dirty = true;
                         last_status_sig.clear();
                         if !active_peers.is_empty() {
-                            broadcast_displays_update(&mut active_peers, &local_displays);
+                            broadcast_displays_update(
+                                &mut active_peers,
+                                &local_displays,
+                                &local_display_scales,
+                            );
                             if let Some(io) = native_io.take() {
                                 io.shutdown();
                             }
@@ -1773,11 +1812,14 @@ pub fn run(
                         }
                         Ok(UiCommand::ApplyLayout { layout }) => {
                             let remotes = remote_display_map(&active_peers);
-                            if let Ok(new_rt) = layout_book.apply_user_layout(
+                            let remote_scales = remote_scale_map(&active_peers);
+                            if let Ok(new_rt) = layout_book.apply_user_layout_with_scales(
                                 &layout.screens,
                                 &local_device_id,
                                 &local_displays,
+                                &local_display_scales,
                                 &remotes,
+                                &remote_scales,
                             ) {
                                 layout_book.save(&layout_file);
                                 screen_numbers_dirty = true;
@@ -1983,19 +2025,21 @@ pub fn run(
                             let dev_id = local_device_id.clone();
                             let dev_name = local_name.clone();
                             let disp = local_displays.clone();
+                            let disp_scales = local_display_scales.clone();
                             let pass = config.passphrase.clone();
                             let rev = layout_book.revision();
                             let screens = layout_book.active_screens().to_vec();
                             let _ = thread::Builder::new()
                                 .name("crossflow-mesh-accept".into())
                                 .spawn(move || {
-                                    match establish_mesh_peer(
+                                    match establish_mesh_peer_with_scales(
                                         stream,
                                         addr,
                                         false,
                                         &dev_id,
                                         &dev_name,
                                         disp,
+                                        disp_scales,
                                         pass.as_deref(),
                                         rev,
                                         screens,
@@ -2077,6 +2121,7 @@ pub fn run(
                                     let dev_id = local_device_id.clone();
                                     let dev_name = local_name.clone();
                                     let disp = local_displays.clone();
+                                    let disp_scales = local_display_scales.clone();
                                     let pass = config.passphrase.clone();
                                     let rev = layout_book.revision();
                                     let screens = layout_book.active_screens().to_vec();
@@ -2087,13 +2132,14 @@ pub fn run(
                                             for (addr, timeout) in better_addrs {
                                                 match TcpStream::connect_timeout(&addr, timeout) {
                                                     Ok(stream) => {
-                                                        match establish_mesh_peer(
+                                                        match establish_mesh_peer_with_scales(
                                                             stream,
                                                             addr,
                                                             true,
                                                             &dev_id,
                                                             &dev_name,
                                                             disp.clone(),
+                                                            disp_scales.clone(),
                                                             pass.as_deref(),
                                                             rev,
                                                             screens.clone(),
@@ -2164,6 +2210,7 @@ pub fn run(
                         let dev_id = local_device_id.clone();
                         let dev_name = local_name.clone();
                         let disp = local_displays.clone();
+                        let disp_scales = local_display_scales.clone();
                         let pass = config.passphrase.clone();
                         let rev = layout_book.revision();
                         let screens = layout_book.active_screens().to_vec();
@@ -2174,13 +2221,14 @@ pub fn run(
                                 for (addr, timeout) in addrs {
                                     match TcpStream::connect_timeout(&addr, timeout) {
                                         Ok(stream) => {
-                                            match establish_mesh_peer(
+                                            match establish_mesh_peer_with_scales(
                                                 stream,
                                                 addr,
                                                 true,
                                                 &dev_id,
                                                 &dev_name,
                                                 disp.clone(),
+                                                disp_scales.clone(),
                                                 pass.as_deref(),
                                                 rev,
                                                 screens.clone(),
@@ -2230,6 +2278,7 @@ pub fn run(
                         let dev_id = local_device_id.clone();
                         let dev_name = local_name.clone();
                         let disp = local_displays.clone();
+                        let disp_scales = local_display_scales.clone();
                         let pass = config.passphrase.clone();
                         let rev = layout_book.revision();
                         let screens = layout_book.active_screens().to_vec();
@@ -2242,13 +2291,14 @@ pub fn run(
                                 )
                                 .map_err(anyhow::Error::from)
                                 .and_then(|stream| {
-                                    establish_mesh_peer(
+                                    establish_mesh_peer_with_scales(
                                         stream,
                                         target,
                                         true,
                                         &dev_id,
                                         &dev_name,
                                         disp,
+                                        disp_scales,
                                         pass.as_deref(),
                                         rev,
                                         screens,
@@ -2415,19 +2465,23 @@ pub fn run(
                                     initiator: peer.initiator,
                                     active_channel_label: active_ch,
                                     displays: peer.displays,
+                                    display_scales: peer.display_scales,
                                     conn: peer.conn,
                                     aux,
                                     supports_lock_control: peer.supports_lock_control,
                                 },
                             );
                             let remotes = remote_display_map(&active_peers);
+                            let remote_scales = remote_scale_map(&active_peers);
                             let adopted = layout_book
-                                .merge_remote_layout(
+                                .merge_remote_layout_with_scales(
                                     peer_rev,
                                     &peer_screens,
                                     &local_device_id,
                                     &local_displays,
+                                    &local_display_scales,
                                     &remotes,
+                                    &remote_scales,
                                 )
                                 .ok()
                                 .flatten();
@@ -2450,7 +2504,7 @@ pub fn run(
                 let mut dead_peers: Vec<(String, &'static str)> = Vec::new();
                 let peer_ids: Vec<String> = active_peers.keys().cloned().collect();
                 let mut inbound_layout_updates: Vec<(String, u64, Vec<crate::session_metadata::SharedScreen>)> = Vec::new();
-                let mut inbound_display_updates: Vec<(String, Vec<Display>)> = Vec::new();
+                let mut inbound_display_updates: Vec<(String, Vec<Display>, Vec<f64>)> = Vec::new();
                 let mut revoke_outbound_from: Vec<String> = Vec::new();
                 let mut pending_file_requests: Vec<(String, u64)> = Vec::new();
                 let mut inbound_arm_failed = false;
@@ -2641,8 +2695,15 @@ pub fn run(
                                             inbound_layout_updates
                                                 .push((pid.clone(), revision, screens));
                                         }
-                                        MeshControl::DisplaysUpdate { displays } => {
-                                            inbound_display_updates.push((pid.clone(), displays));
+                                        MeshControl::DisplaysUpdate {
+                                            displays,
+                                            display_scales,
+                                        } => {
+                                            inbound_display_updates.push((
+                                                pid.clone(),
+                                                displays,
+                                                display_scales,
+                                            ));
                                         }
                                         MeshControl::FocusState {
                                             focus_device_id,
@@ -2723,13 +2784,14 @@ pub fn run(
                     }
                 }
 
-                // Apply any received remote DisplaysUpdate (orientation / resolution / hotplug)
-                for (from_id, displays) in inbound_display_updates {
+                // Apply any received remote DisplaysUpdate (orientation / resolution / DPI / hotplug)
+                for (from_id, displays, display_scales) in inbound_display_updates {
                     if crate::pair_wire::validate_inventory(&displays).is_ok()
                         && let Some(peer) = active_peers.get_mut(&from_id)
-                        && peer.displays != displays
+                        && (peer.displays != displays || peer.display_scales != display_scales)
                     {
                         peer.displays = displays;
+                        peer.display_scales = display_scales;
                         if active_outbound_target.as_deref() == Some(from_id.as_str()) {
                             active_outbound_target = None;
                             if let Some(ref mut io) = native_io
@@ -2756,12 +2818,15 @@ pub fn run(
                 // Merge any received LayoutSync updates
                 for (from_id, rev, screens) in inbound_layout_updates {
                     let remotes = remote_display_map(&active_peers);
-                    if let Ok(Some(new_rt)) = layout_book.merge_remote_layout(
+                    let remote_scales = remote_scale_map(&active_peers);
+                    if let Ok(Some(new_rt)) = layout_book.merge_remote_layout_with_scales(
                         rev,
                         &screens,
                         &local_device_id,
                         &local_displays,
+                        &local_display_scales,
                         &remotes,
+                        &remote_scales,
                     ) {
                         layout_book.save(&layout_file);
                         screen_numbers_dirty = true;
@@ -2826,9 +2891,14 @@ pub fn run(
                         last_native_io_attempt = Instant::now();
                     }
                     let remotes = remote_display_map(&active_peers);
-                    if let Ok(rt) =
-                        layout_book.rebuild(&local_device_id, &local_displays, &remotes)
-                    {
+                    let remote_scales = remote_scale_map(&active_peers);
+                    if let Ok(rt) = layout_book.rebuild_with_scales(
+                        &local_device_id,
+                        &local_displays,
+                        &local_display_scales,
+                        &remotes,
+                        &remote_scales,
+                    ) {
                         layout_book.save(&layout_file);
                         if let Some(ref io) = native_io {
                             let _ = io.source.update_runtime(rt);
@@ -3297,9 +3367,9 @@ pub fn run(
                     if restart_native != Some("arm_reset_err") {
                         inbound_owner = None;
                     }
-                    if let Ok(inv) = (platform.inventory)()
+                    if let Ok((inv, inv_scales)) = local_inventory_with_scales(&platform)
                         && !inv.is_empty()
-                        && inv != local_displays
+                        && (inv != local_displays || inv_scales != local_display_scales)
                     {
                         log.write(
                             "mesh_local_displays_changed",
@@ -3310,9 +3380,14 @@ pub fn run(
                             }),
                         );
                         local_displays = inv;
+                        local_display_scales = inv_scales;
                         screen_numbers_dirty = true;
                         last_status_sig.clear();
-                        broadcast_displays_update(&mut active_peers, &local_displays);
+                        broadcast_displays_update(
+                            &mut active_peers,
+                            &local_displays,
+                            &local_display_scales,
+                        );
                     }
                 }
 
@@ -3532,7 +3607,10 @@ pub fn run(
                             peer_name: focused_or_first_peer.map(|p| p.name.clone()),
                             peer_address: focused_or_first_peer.map(|p| p.peer_addr.to_string()),
                             listen_endpoint: listen_endpoint.clone(),
-                            local_displays: local_displays.clone(),
+                            local_displays: logical_displays_for_ui(
+                                &local_displays,
+                                &local_display_scales,
+                            ),
                             discovered_peers: discovered_compat,
                             shared_layout,
                             screen_numbers: numbered_screens.clone(),

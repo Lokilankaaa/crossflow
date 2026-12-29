@@ -1265,6 +1265,7 @@ mod tests {
             y: 0.,
             width: 100.,
             height: 100.,
+            scale: 1.0,
         };
         let a = native(r"\\.\DISPLAY1");
         let b = native(r"\\.\DISPLAY2");

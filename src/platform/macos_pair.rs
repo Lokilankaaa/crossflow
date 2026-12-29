@@ -26,6 +26,12 @@ pub fn platform() -> Platform {
     }
 }
 
+pub fn inventory_with_scales() -> Result<(Vec<Display>, Vec<f64>)> {
+    let displays = inventory()?;
+    let scales = vec![1.0; displays.len()];
+    Ok((displays, scales))
+}
+
 fn inventory() -> Result<Vec<Display>> {
     Ok(macos::native_displays()?
         .into_iter()

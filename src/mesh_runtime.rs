@@ -41,6 +41,8 @@ pub enum MeshControl {
         name: String,
         platform: String,
         displays: Vec<Display>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        display_scales: Vec<f64>,
         layout_revision: u64,
         #[serde(default)]
         layout_screens: Vec<SharedScreen>,
@@ -57,6 +59,8 @@ pub enum MeshControl {
     },
     DisplaysUpdate {
         displays: Vec<Display>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        display_scales: Vec<f64>,
     },
     FocusState {
         focus_device_id: Option<String>,
@@ -83,6 +87,7 @@ pub struct HandshakedMeshPeer {
     pub name: String,
     pub platform: String,
     pub displays: Vec<Display>,
+    pub display_scales: Vec<f64>,
     pub layout_revision: u64,
     pub layout_screens: Vec<SharedScreen>,
     pub aux_port: Option<u16>,
@@ -177,12 +182,41 @@ fn decode_packet(plain: &[u8]) -> Result<MeshPacket> {
 /// accepted or dialed TCP stream, returning a ready non-blocking `HandshakedMeshPeer`.
 #[allow(clippy::too_many_arguments)]
 pub fn establish_mesh_peer(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    initiator: bool,
+    local_device_id: &str,
+    local_name: &str,
+    local_displays: Vec<Display>,
+    passphrase: Option<&str>,
+    layout_revision: u64,
+    layout_screens: Vec<SharedScreen>,
+    local_aux_port: Option<u16>,
+) -> Result<HandshakedMeshPeer> {
+    establish_mesh_peer_with_scales(
+        stream,
+        peer_addr,
+        initiator,
+        local_device_id,
+        local_name,
+        local_displays,
+        Vec::new(),
+        passphrase,
+        layout_revision,
+        layout_screens,
+        local_aux_port,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn establish_mesh_peer_with_scales(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
     initiator: bool,
     local_device_id: &str,
     local_name: &str,
     local_displays: Vec<Display>,
+    local_display_scales: Vec<f64>,
     passphrase: Option<&str>,
     layout_revision: u64,
     layout_screens: Vec<SharedScreen>,
@@ -204,6 +238,7 @@ pub fn establish_mesh_peer(
         name: local_name.to_string(),
         platform: std::env::consts::OS.to_string(),
         displays: local_displays,
+        display_scales: local_display_scales,
         layout_revision,
         layout_screens,
         aux_port: local_aux_port,
@@ -224,6 +259,7 @@ pub fn establish_mesh_peer(
         name,
         platform,
         displays,
+        display_scales,
         layout_revision: peer_rev,
         layout_screens: peer_screens,
         aux_port: peer_aux_port,
@@ -249,6 +285,7 @@ pub fn establish_mesh_peer(
         },
         platform,
         displays,
+        display_scales,
         layout_revision: peer_rev,
         layout_screens: peer_screens,
         aux_port: peer_aux_port,
@@ -573,29 +610,220 @@ impl MeshLayoutBook {
             screens: self.active_screens.clone(),
         })
     }
+}
 
-    /// Rebuild `active_screens` and a multi-device `RuntimeLayout` (`remote_device_id == "*"`)
-    /// for `{local} ∪ remote_peers`, preserving saved positions whenever non-overlapping and
-    /// cleanly placing any new or colliding peer to the right of the current bounding box.
+fn normalize_display_scale(scale: Option<f64>) -> f64 {
+    match scale {
+        Some(s) if s.is_finite() && (0.5..=8.0).contains(&s) => s,
+        _ => 1.0,
+    }
+}
+
+fn rects_overlap(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
+    a.0 < b.0 + b.2 && a.0 + a.2 > b.0 && a.1 < b.1 + b.3 && a.1 + a.3 > b.1
+}
+
+/// Convert a single device's physical monitor rectangles into logical (DPI-scaled)
+/// arrangement rectangles `(x, y, width, height)` normalized to `(0, 0)` origin,
+/// while preserving exact edge adjacency across both uniform-DPI and mixed-DPI setups.
+/// `Binding::native` always keeps the untouched physical coordinates for input routing.
+pub fn compute_logical_device_rects(
+    displays: &[Display],
+    scales: &[f64],
+) -> Vec<(f64, f64, f64, f64)> {
+    if displays.is_empty() {
+        return Vec::new();
+    }
+    let norm_scales: Vec<f64> = (0..displays.len())
+        .map(|i| normalize_display_scale(scales.get(i).copied()))
+        .collect();
+    let dims: Vec<(f64, f64)> = displays
+        .iter()
+        .zip(&norm_scales)
+        .map(|(d, &s)| {
+            if (s - 1.0).abs() < 1e-6 {
+                (d.width, d.height)
+            } else {
+                ((d.width / s).round().max(1.0), (d.height / s).round().max(1.0))
+            }
+        })
+        .collect();
+
+    if displays.len() == 1 {
+        return vec![(0.0, 0.0, dims[0].0, dims[0].1)];
+    }
+
+    let first_scale = norm_scales[0];
+    let uniform_scale = norm_scales.iter().all(|&s| (s - first_scale).abs() < 1e-6);
+    if uniform_scale {
+        let min_x = displays.iter().map(|d| d.x).fold(f64::INFINITY, f64::min);
+        let min_y = displays.iter().map(|d| d.y).fold(f64::INFINITY, f64::min);
+        let rects: Vec<(f64, f64, f64, f64)> = displays
+            .iter()
+            .zip(&dims)
+            .map(|(d, &(lw, lh))| {
+                if (first_scale - 1.0).abs() < 1e-6 {
+                    (d.x - min_x, d.y - min_y, lw, lh)
+                } else {
+                    (
+                        ((d.x - min_x) / first_scale).round(),
+                        ((d.y - min_y) / first_scale).round(),
+                        lw,
+                        lh,
+                    )
+                }
+            })
+            .collect();
+        let any_overlap = (0..rects.len())
+            .any(|i| ((i + 1)..rects.len()).any(|j| rects_overlap(rects[i], rects[j])));
+        if !any_overlap {
+            return rects;
+        }
+    }
+
+    // Mixed-DPI multi-monitor placement: start from the primary (or leftmost) monitor
+    // and snap each touching monitor flush onto its neighbor's logical edge.
+    let root = displays
+        .iter()
+        .position(|d| d.x.abs() < 1e-6 && d.y.abs() < 1e-6)
+        .unwrap_or_else(|| {
+            displays
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)))
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        });
+    let mut placed: Vec<Option<(f64, f64, f64, f64)>> = vec![None; displays.len()];
+    placed[root] = Some((0.0, 0.0, dims[root].0, dims[root].1));
+
+    while placed.iter().any(Option::is_none) {
+        let mut best: Option<(usize, f64, (f64, f64, f64, f64))> = None;
+        for (i, d) in displays.iter().enumerate() {
+            if placed[i].is_some() {
+                continue;
+            }
+            let (lw, lh) = dims[i];
+            for (j, dj) in displays.iter().enumerate() {
+                let Some(pj) = placed[j] else {
+                    continue;
+                };
+                // Check physical edge contacts (right, left, bottom, top)
+                let v_ov = (d.y + d.height).min(dj.y + dj.height) - d.y.max(dj.y);
+                let h_ov = (d.x + d.width).min(dj.x + dj.width) - d.x.max(dj.x);
+                let mut candidates: Vec<(f64, (f64, f64, f64, f64))> = Vec::new();
+                if v_ov > 0.0 && (d.x - (dj.x + dj.width)).abs() <= 2.0 {
+                    let ly = (pj.1 + ((d.y - dj.y) / dj.height) * pj.3).round();
+                    candidates.push((v_ov, (pj.0 + pj.2, ly, lw, lh)));
+                }
+                if v_ov > 0.0 && ((d.x + d.width) - dj.x).abs() <= 2.0 {
+                    let ly = (pj.1 + ((d.y - dj.y) / dj.height) * pj.3).round();
+                    candidates.push((v_ov, (pj.0 - lw, ly, lw, lh)));
+                }
+                if h_ov > 0.0 && (d.y - (dj.y + dj.height)).abs() <= 2.0 {
+                    let lx = (pj.0 + ((d.x - dj.x) / dj.width) * pj.2).round();
+                    candidates.push((h_ov, (lx, pj.1 + pj.3, lw, lh)));
+                }
+                if h_ov > 0.0 && ((d.y + d.height) - dj.y).abs() <= 2.0 {
+                    let lx = (pj.0 + ((d.x - dj.x) / dj.width) * pj.2).round();
+                    candidates.push((h_ov, (lx, pj.1 - lh, lw, lh)));
+                }
+                for (score, cand) in candidates {
+                    let collides = placed
+                        .iter()
+                        .flatten()
+                        .any(|&other| rects_overlap(cand, other));
+                    if !collides && best.is_none_or(|(_, s, _)| score > s) {
+                        best = Some((i, score, cand));
+                    }
+                }
+            }
+        }
+        if let Some((idx, _, rect)) = best {
+            placed[idx] = Some(rect);
+        } else {
+            let next_idx = placed.iter().position(Option::is_none).unwrap();
+            let (lw, lh) = dims[next_idx];
+            let max_r = placed
+                .iter()
+                .flatten()
+                .map(|r| r.0 + r.2)
+                .fold(0.0f64, f64::max);
+            placed[next_idx] = Some((max_r, 0.0, lw, lh));
+        }
+    }
+
+    let mut out: Vec<(f64, f64, f64, f64)> = placed.into_iter().map(Option::unwrap).collect();
+    let min_x = out.iter().map(|r| r.0).fold(f64::INFINITY, f64::min);
+    let min_y = out.iter().map(|r| r.1).fold(f64::INFINITY, f64::min);
+    for r in &mut out {
+        r.0 -= min_x;
+        r.1 -= min_y;
+    }
+    out
+}
+
+/// Produce UI-friendly logical `Display` copies for local preview before peers connect.
+pub fn logical_displays_for_ui(displays: &[Display], scales: &[f64]) -> Vec<Display> {
+    let rects = compute_logical_device_rects(displays, scales);
+    displays
+        .iter()
+        .zip(rects)
+        .map(|(d, (x, y, width, height))| Display {
+            native_id: d.native_id.clone(),
+            wire_id: d.wire_id,
+            x,
+            y,
+            width,
+            height,
+        })
+        .collect()
+}
+
+impl MeshLayoutBook {
     pub fn rebuild(
         &mut self,
         local_device_id: &str,
         local_displays: &[Display],
         remote_peers: &BTreeMap<String, Vec<Display>>,
     ) -> Result<RuntimeLayout> {
-        let mut device_groups: Vec<(&str, &[Display])> = Vec::with_capacity(1 + remote_peers.len());
-        device_groups.push((local_device_id, local_displays));
+        let empty_remote_scales = BTreeMap::new();
+        self.rebuild_with_scales(
+            local_device_id,
+            local_displays,
+            &[],
+            remote_peers,
+            &empty_remote_scales,
+        )
+    }
+
+    pub fn rebuild_with_scales(
+        &mut self,
+        local_device_id: &str,
+        local_displays: &[Display],
+        local_scales: &[f64],
+        remote_peers: &BTreeMap<String, Vec<Display>>,
+        remote_scales: &BTreeMap<String, Vec<f64>>,
+    ) -> Result<RuntimeLayout> {
+        let mut device_groups: Vec<(&str, &[Display], &[f64])> =
+            Vec::with_capacity(1 + remote_peers.len());
+        device_groups.push((local_device_id, local_displays, local_scales));
         for (peer_id, displays) in remote_peers {
-            device_groups.push((peer_id.as_str(), displays.as_slice()));
+            let scales = remote_scales
+                .get(peer_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            device_groups.push((peer_id.as_str(), displays.as_slice(), scales));
         }
 
         let mut placed: Vec<SharedScreen> = Vec::new();
         let mut bindings: Vec<Binding> = Vec::new();
 
-        for &(dev_id, displays) in &device_groups {
+        for &(dev_id, displays, scales) in &device_groups {
             if displays.is_empty() {
                 continue;
             }
+            let logical = compute_logical_device_rects(displays, scales);
             // 1. Try placing all of this device's monitors at their remembered positions.
             let all_saved = displays
                 .iter()
@@ -604,7 +832,7 @@ impl MeshLayoutBook {
             let mut candidate_bindings = Vec::with_capacity(displays.len());
 
             if all_saved {
-                for d in displays {
+                for (d, &(_, _, lw, lh)) in displays.iter().zip(&logical) {
                     let (sx, sy) = self.saved_positions[&pos_key(dev_id, &d.native_id)];
                     let sid = canonical_screen_id(dev_id, d.wire_id);
                     candidate_screens.push(SharedScreen {
@@ -613,8 +841,8 @@ impl MeshLayoutBook {
                         native_id: d.native_id.clone(),
                         x: sx,
                         y: sy,
-                        width: d.width,
-                        height: d.height,
+                        width: lw,
+                        height: lh,
                     });
                     candidate_bindings.push(Binding {
                         screen_id: sid,
@@ -636,8 +864,6 @@ impl MeshLayoutBook {
             if !saved_ok {
                 candidate_screens.clear();
                 candidate_bindings.clear();
-                let min_x = displays.iter().map(|d| d.x).fold(f64::INFINITY, f64::min);
-                let min_y = displays.iter().map(|d| d.y).fold(f64::INFINITY, f64::min);
                 let rightmost = placed
                     .iter()
                     .max_by(|a, b| (a.x + a.width).total_cmp(&(b.x + b.width)));
@@ -645,18 +871,18 @@ impl MeshLayoutBook {
                     Some(anchor) => (anchor.x + anchor.width, anchor.y),
                     None => (0.0, 0.0),
                 };
-                for d in displays {
+                for (d, &(lx, ly, lw, lh)) in displays.iter().zip(&logical) {
                     let sid = canonical_screen_id(dev_id, d.wire_id);
-                    let sx = base_x + (d.x - min_x);
-                    let sy = base_y + (d.y - min_y);
+                    let sx = base_x + lx;
+                    let sy = base_y + ly;
                     candidate_screens.push(SharedScreen {
                         id: sid.clone(),
                         device_id: dev_id.to_string(),
                         native_id: d.native_id.clone(),
                         x: sx,
                         y: sy,
-                        width: d.width,
-                        height: d.height,
+                        width: lw,
+                        height: lh,
                     });
                     candidate_bindings.push(Binding {
                         screen_id: sid,
@@ -683,37 +909,36 @@ impl MeshLayoutBook {
         }
 
         // If an intermediate bridge device in a 3+ device chain is temporarily offline
-        // (e.g. A — B — C while B reconnects), or a display rotated/resized leaving a
-        // dead gap, compute a temporary edge-to-edge placement for the active screens
+        // (e.g. A — B — C while B reconnects), or a display rotated/resized/rescaled leaving
+        // a dead gap, compute a temporary edge-to-edge placement for the active screens
         // WITHOUT overwriting `saved_positions`. As soon as the bridge device returns,
         // the user's saved multi-device layout restores automatically!
         if !all_screens_connected(&placed) {
             let mut resnapped: Vec<SharedScreen> = Vec::with_capacity(placed.len());
             let mut resnapped_bindings: Vec<Binding> = Vec::with_capacity(bindings.len());
-            for (dev_id, displays) in &device_groups {
+            for &(dev_id, displays, scales) in &device_groups {
                 if displays.is_empty() {
                     continue;
                 }
-                let min_x = displays.iter().map(|d| d.x).fold(f64::INFINITY, f64::min);
-                let min_y = displays.iter().map(|d| d.y).fold(f64::INFINITY, f64::min);
+                let logical = compute_logical_device_rects(displays, scales);
                 let anchor_x = resnapped
                     .iter()
                     .map(|s| s.x + s.width)
                     .fold(f64::NEG_INFINITY, f64::max);
                 let base_x = if anchor_x.is_finite() { anchor_x } else { 0.0 };
                 let base_y = 0.0;
-                for d in *displays {
+                for (d, &(lx, ly, lw, lh)) in displays.iter().zip(&logical) {
                     let sid = canonical_screen_id(dev_id, d.wire_id);
-                    let sx = base_x + (d.x - min_x);
-                    let sy = base_y + (d.y - min_y);
+                    let sx = base_x + lx;
+                    let sy = base_y + ly;
                     resnapped.push(SharedScreen {
                         id: sid.clone(),
-                        device_id: (*dev_id).to_string(),
+                        device_id: dev_id.to_string(),
                         native_id: d.native_id.clone(),
                         x: sx,
                         y: sy,
-                        width: d.width,
-                        height: d.height,
+                        width: lw,
+                        height: lh,
                     });
                     resnapped_bindings.push(Binding {
                         screen_id: sid,
@@ -765,13 +990,39 @@ impl MeshLayoutBook {
         local_displays: &[Display],
         remote_peers: &BTreeMap<String, Vec<Display>>,
     ) -> Result<RuntimeLayout> {
+        let empty = BTreeMap::new();
+        self.apply_user_layout_with_scales(
+            screens,
+            local_device_id,
+            local_displays,
+            &[],
+            remote_peers,
+            &empty,
+        )
+    }
+
+    pub fn apply_user_layout_with_scales(
+        &mut self,
+        screens: &[SharedScreen],
+        local_device_id: &str,
+        local_displays: &[Display],
+        local_scales: &[f64],
+        remote_peers: &BTreeMap<String, Vec<Display>>,
+        remote_scales: &BTreeMap<String, Vec<f64>>,
+    ) -> Result<RuntimeLayout> {
         validate_mesh_screens(screens)?;
         for s in screens {
             self.saved_positions
                 .insert(pos_key(&s.device_id, &s.native_id), (s.x, s.y));
         }
         self.revision = self.revision.saturating_add(1);
-        self.rebuild(local_device_id, local_displays, remote_peers)
+        self.rebuild_with_scales(
+            local_device_id,
+            local_displays,
+            local_scales,
+            remote_peers,
+            remote_scales,
+        )
     }
 
     /// Merge a remote peer's Lamport-versioned layout update if `remote_revision > self.revision`,
@@ -784,6 +1035,29 @@ impl MeshLayoutBook {
         local_device_id: &str,
         local_displays: &[Display],
         remote_peers: &BTreeMap<String, Vec<Display>>,
+    ) -> Result<Option<RuntimeLayout>> {
+        let empty = BTreeMap::new();
+        self.merge_remote_layout_with_scales(
+            remote_revision,
+            remote_screens,
+            local_device_id,
+            local_displays,
+            &[],
+            remote_peers,
+            &empty,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn merge_remote_layout_with_scales(
+        &mut self,
+        remote_revision: u64,
+        remote_screens: &[SharedScreen],
+        local_device_id: &str,
+        local_displays: &[Display],
+        local_scales: &[f64],
+        remote_peers: &BTreeMap<String, Vec<Display>>,
+        remote_scales: &BTreeMap<String, Vec<f64>>,
     ) -> Result<Option<RuntimeLayout>> {
         if remote_revision < self.revision || remote_screens.is_empty() {
             return Ok(None);
@@ -803,10 +1077,12 @@ impl MeshLayoutBook {
             if !learned {
                 return Ok(None);
             }
-            return Ok(Some(self.rebuild(
+            return Ok(Some(self.rebuild_with_scales(
                 local_device_id,
                 local_displays,
+                local_scales,
                 remote_peers,
+                remote_scales,
             )?));
         }
         for s in remote_screens {
@@ -814,10 +1090,12 @@ impl MeshLayoutBook {
                 .insert(pos_key(&s.device_id, &s.native_id), (s.x, s.y));
         }
         self.revision = remote_revision;
-        Ok(Some(self.rebuild(
+        Ok(Some(self.rebuild_with_scales(
             local_device_id,
             local_displays,
+            local_scales,
             remote_peers,
+            remote_scales,
         )?))
     }
 }
@@ -1284,11 +1562,16 @@ mod tests {
         // Also test DisplayUpdate serialization roundtrip
         let ctrl = MeshControl::DisplaysUpdate {
             displays: local_port.clone(),
+            display_scales: vec![2.0],
         };
         let encoded = encode_control_plaintext(&ctrl).unwrap();
         match decode_packet(&encoded).unwrap() {
-            MeshPacket::Control(MeshControl::DisplaysUpdate { displays }) => {
+            MeshPacket::Control(MeshControl::DisplaysUpdate {
+                displays,
+                display_scales,
+            }) => {
                 assert_eq!(displays, local_port);
+                assert_eq!(display_scales, vec![2.0]);
             }
             other => panic!("expected DisplaysUpdate, got {other:?}"),
         }
@@ -1362,5 +1645,64 @@ mod tests {
         assert_eq!(by_native["WIN1-1"], (0., 0.));
         assert_eq!(by_native["MAC-1"], (1000., 2160.));
         assert_eq!(by_native["WIN2-1"], (800., 3116.));
+    }
+
+    #[test]
+    fn windows_200_percent_dpi_scales_layout_to_logical_while_preserving_physical_binding() {
+        let win = "a".repeat(64);
+        let mac = "b".repeat(64);
+        let d_win = vec![disp("WIN-1", 1, 0., 0., 3300., 2200.)];
+        let s_win = vec![2.0];
+        let d_mac = vec![disp("MAC-1", 2, 0., 0., 1920., 1080.)];
+        let mut remotes = BTreeMap::new();
+        remotes.insert(mac.clone(), d_mac);
+        let mut remote_scales = BTreeMap::new();
+        remote_scales.insert(mac.clone(), vec![1.0]);
+
+        let mut book = MeshLayoutBook {
+            revision: 1,
+            saved_positions: HashMap::new(),
+            active_screens: Vec::new(),
+        };
+        let rt = book
+            .rebuild_with_scales(&win, &d_win, &s_win, &remotes, &remote_scales)
+            .unwrap();
+
+        let win_scr = book
+            .active_screens()
+            .iter()
+            .find(|s| s.device_id == win)
+            .unwrap();
+        let mac_scr = book
+            .active_screens()
+            .iter()
+            .find(|s| s.device_id == mac)
+            .unwrap();
+        assert_eq!((win_scr.x, win_scr.y, win_scr.width, win_scr.height), (0., 0., 1650., 1100.));
+        assert_eq!((mac_scr.x, mac_scr.y, mac_scr.width, mac_scr.height), (1650., 0., 1920., 1080.));
+
+        // Physical NativeRect remains untouched (3300x2200) and maps logical center -> physical center.
+        let win_binding = rt.bindings.iter().find(|b| b.screen_id == win_scr.id).unwrap();
+        assert_eq!(win_binding.native.width, 3300.);
+        assert_eq!(win_binding.native.height, 2200.);
+        let native_center = rt
+            .native_point(&crate::screen_runtime::Focus {
+                screen_id: win_scr.id.clone(),
+                point: Point { x: 825., y: 550. },
+            })
+            .unwrap();
+        assert_eq!(native_center, Point { x: 1650., y: 1100. });
+    }
+
+    #[test]
+    fn mixed_dpi_windows_dual_monitors_touch_without_gap_or_overlap() {
+        let displays = vec![
+            disp("WIN-LAPTOP", 1, 0., 0., 3300., 2200.),
+            disp("WIN-EXT", 2, 3300., 0., 1920., 1080.),
+        ];
+        let scales = vec![2.0, 1.0];
+        let rects = compute_logical_device_rects(&displays, &scales);
+        assert_eq!(rects[0], (0., 0., 1650., 1100.));
+        assert_eq!(rects[1], (1650., 0., 1920., 1080.));
     }
 }

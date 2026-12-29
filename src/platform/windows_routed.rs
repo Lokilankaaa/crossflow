@@ -37,7 +37,8 @@ use windows_sys::Win32::{
         HiDpi::{
             AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT,
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetAwarenessFromDpiAwarenessContext,
-            GetThreadDpiAwarenessContext, SetThreadDpiAwarenessContext,
+            GetDpiForMonitor, GetThreadDpiAwarenessContext, MDT_EFFECTIVE_DPI,
+            SetThreadDpiAwarenessContext,
         },
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
@@ -67,6 +68,7 @@ pub struct NativeDisplay {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    pub scale: f64,
 }
 
 pub fn cursor_position() -> Result<(f64, f64), String> {
@@ -205,12 +207,24 @@ pub fn displays() -> Result<Vec<NativeDisplay>, String> {
             if id.is_empty() || state.items.iter().any(|item| item.id == id) {
                 return Err("empty or duplicate monitor device name".into());
             }
+            let mut dpi_x: u32 = 96;
+            let mut dpi_y: u32 = 96;
+            let scale = if unsafe {
+                GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+            } == 0
+                && (48..=768).contains(&dpi_x)
+            {
+                f64::from(dpi_x) / 96.0
+            } else {
+                1.0
+            };
             state.items.push(NativeDisplay {
                 id,
                 x: f64::from(bounds.left),
                 y: f64::from(bounds.top),
                 width: width as f64,
                 height: height as f64,
+                scale,
             });
             Ok(())
         }));
