@@ -8,7 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased] (`dev`)
 
-_暂无未发布变更。_
+### Fixed
+- **修复 Windows 11「跨显示器轻松移动光标」吸附瞬移导致 L 型错位三屏串屏的问题（Windows + macOS，#13）**：
+  - `RuntimeLayout::local_segment_with_delta` 在跨本机显示器边界时优先沿真实物理鼠标位移方向 `(dx, dy)` 追踪（兼容指针加速，并过滤本机到本机的冗余光标 warp）。当两台同机显示器上下错位、远端设备嵌在凹角边缘时，不再被 Windows 11 竖向吸附瞬移拽回本机另一块屏，可顺畅直接切入相邻远端屏幕。
 
 ---
 
