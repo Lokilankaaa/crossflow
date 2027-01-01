@@ -353,14 +353,15 @@ impl RoutedInput {
             }
             let previous = self.last_local_native;
             let segment = if let Some(previous) = previous {
-                self.config.local_segment(previous, native)?
+                self.config
+                    .local_segment_with_delta(previous, native, dx, dy)?
             } else {
                 None
             };
-            self.last_local_native = Some(native);
             let candidate = match segment {
                 Some(f) => Some(f),
                 None => {
+                    self.last_local_native = Some(native);
                     if let Some(p) = previous {
                         // Only axes already clamped at the edge represent unused
                         // motion. Native movement along the edge was applied by OS.
@@ -872,5 +873,50 @@ mod tests {
         assert_eq!(r.focus.as_ref().unwrap().point, Point { x: 50., y: 150. });
         assert!(r.movement(Point { x: 50., y: 50. }, 10., 5., 2).unwrap().is_none());
         assert_eq!(r.focus.as_ref().unwrap().point, Point { x: 60., y: 155. });
+    }
+
+    #[test]
+    fn l_shaped_staggered_three_screen_handoff_and_return_ignore_os_warp() {
+        let cfg: RuntimeLayout = serde_json::from_str(
+            r#"{
+                "local_device_id":"desktop",
+                "remote_device_id":"laptop",
+                "layout":{"screens":[
+                    {"id":"s1","device_id":"desktop","x":0,"y":0,"width":597,"height":336},
+                    {"id":"s2","device_id":"desktop","x":597,"y":168,"width":597,"height":336},
+                    {"id":"s3","device_id":"laptop","x":253,"y":336,"width":344,"height":215}
+                ]},
+                "bindings":[
+                    {"screen_id":"s1","native_id":"1","native":{"x":-2560,"y":-720,"width":2560,"height":1440}},
+                    {"screen_id":"s2","native_id":"2","native":{"x":0,"y":0,"width":2560,"height":1440}},
+                    {"screen_id":"s3","native_id":"3","native":{"x":0,"y":0,"width":2560,"height":1600}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut r = RoutedInput::new(cfg).unwrap();
+        {
+            let mut q = r.input.lock().unwrap();
+            q.seed_physical_held([], []).unwrap();
+            q.begin_session();
+        }
+        r.sync();
+        assert!(r.enable(r.generation));
+
+        // Seed cursor at #2 lower-left (12, 1100)
+        assert!(r.movement(Point { x: 12., y: 1100. }, 0., 0., 1).unwrap().is_none());
+        // Physical move left (-15, 0) while Windows 11 warps cursor to #1 bottom-right (-1, 719)
+        assert!(r.movement(Point { x: -1., y: 719. }, -15., 0., 2).unwrap().is_none());
+        assert!(r.remote_gate.load(Ordering::Acquire));
+        assert_eq!(r.focus_identity(), (Some("laptop".into()), Some("s3".into())));
+
+        // Moving right from #3 returns smoothly onto #2 lower-left (NOT #1!)
+        let back_to_s2 = r
+            .movement(Point { x: -1., y: 719. }, 20., 0., 3)
+            .unwrap()
+            .expect("moving right from #3 must return to local #2");
+        assert!(!r.remote_gate.load(Ordering::Acquire));
+        assert_eq!(r.focus_identity(), (Some("desktop".into()), Some("s2".into())));
+        assert!(back_to_s2.x >= 0.0 && back_to_s2.y > 900.0);
     }
 }

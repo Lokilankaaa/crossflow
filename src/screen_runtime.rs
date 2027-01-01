@@ -209,6 +209,21 @@ impl RuntimeLayout {
     /// Raw Input dispatch. Trace from the last observed native point so an
     /// arranged remote screen inserted between those monitors is not skipped.
     pub fn local_segment(&self, previous: Point, current: Point) -> Result<Option<Focus>> {
+        self.local_segment_with_delta(previous, current, 0.0, 0.0)
+    }
+
+    /// Like `local_segment`, but uses the physical hardware delta `(dx, dy)` when
+    /// available so OS cursor-easing warps across staggered local monitors (such
+    /// as Windows 11 "Ease cursor movement between displays" snapping `#2`
+    /// lower-left up into `#1` bottom-right) cannot deflect a crossing away from
+    /// an adjacent remote screen tucked into the L-shaped notch.
+    pub fn local_segment_with_delta(
+        &self,
+        previous: Point,
+        current: Point,
+        dx: f64,
+        dy: f64,
+    ) -> Result<Option<Focus>> {
         let (Some(from), Some(to)) = (self.local_focus(previous), self.local_focus(current)) else {
             return Ok(None);
         };
@@ -217,24 +232,71 @@ impl RuntimeLayout {
         }
         let source = self.screen(&from.screen_id)?;
         let n = &self.binding(&from.screen_id)?.native;
-        let dx = (current.x - previous.x) * source.width / n.width;
-        let dy = (current.y - previous.y) * source.height / n.height;
-        if dx.abs() > 20000.0 || dy.abs() > 20000.0 {
+        let has_hw_delta = dx.is_finite()
+            && dy.is_finite()
+            && (dx != 0.0 || dy != 0.0)
+            && dx.abs() <= 20_000.0
+            && dy.abs() <= 20_000.0;
+
+        if has_hw_delta {
+            // Preserve the true physical movement direction `dy / dx` while
+            // extending past the boundary of `n` that `current` exited (handles
+            // Windows pointer acceleration where `|current - previous| > |dx|`).
+            let mut need_t = 1.0_f64;
+            if current.x < n.x && dx < 0.0 {
+                need_t = need_t.max((previous.x - n.x + 1.0) / (-dx));
+            } else if current.x >= n.x + n.width && dx > 0.0 {
+                need_t = need_t.max((n.x + n.width - previous.x + 1.0) / dx);
+            }
+            if current.y < n.y && dy < 0.0 {
+                need_t = need_t.max((previous.y - n.y + 1.0) / (-dy));
+            } else if current.y >= n.y + n.height && dy > 0.0 {
+                need_t = need_t.max((n.y + n.height - previous.y + 1.0) / dy);
+            }
+            let scale = need_t.min(50.0);
+            let ldx = (dx * scale) * source.width / n.width;
+            let ldy = (dy * scale) * source.height / n.height;
+            if !ldx.is_finite() || !ldy.is_finite() || ldx.abs() > 20_000.0 || ldy.abs() > 20_000.0
+            {
+                return Ok(None);
+            }
+            let end = Point {
+                x: from.point.x + ldx,
+                y: from.point.y + ldy,
+            };
+            let Some(c) = self.layout.crossing(&from.screen_id, from.point, end)? else {
+                return Ok(None);
+            };
+            if c.target_device_id == self.local_device_id {
+                return Ok(None);
+            }
+            // Carry only the uninflated remaining physical motion into the remote screen.
+            let entry_focus = Focus {
+                screen_id: c.target_screen_id,
+                point: c.entry,
+            };
+            let rem_dx = (1.0 - c.fraction) * dx * source.width / n.width;
+            let rem_dy = (1.0 - c.fraction) * dy * source.height / n.height;
+            return Ok(Some(self.advance(&entry_focus, rem_dx, rem_dy)?));
+        }
+
+        let seg_dx = (current.x - previous.x) * source.width / n.width;
+        let seg_dy = (current.y - previous.y) * source.height / n.height;
+        if seg_dx.abs() > 20000.0 || seg_dy.abs() > 20000.0 {
             return Ok(None);
         }
         let end = Point {
-            x: from.point.x + dx,
-            y: from.point.y + dy,
+            x: from.point.x + seg_dx,
+            y: from.point.y + seg_dy,
         };
         // No configured neighbor means leave the user's native desktop alone.
-        if self
-            .layout
-            .crossing(&from.screen_id, from.point, end)?
-            .is_none()
-        {
+        let Some(c) = self.layout.crossing(&from.screen_id, from.point, end)? else {
+            return Ok(None);
+        };
+        if c.target_device_id == self.local_device_id {
             return Ok(None);
         }
-        Ok(Some(self.advance(&from, dx, dy)?))
+        Ok(Some(self.advance(&from, seg_dx, seg_dy)?))
     }
 
     /// Carry remaining movement through adjacent screens; gaps and corners
@@ -378,5 +440,108 @@ mod tests {
             .unwrap();
         assert_eq!(f.screen_id, "m");
         assert_eq!(c.native_point(&f).unwrap(), Point { x: 3., y: 50. });
+    }
+
+    #[test]
+    fn l_shaped_staggered_windows11_ease_cursor_warp_crosses_into_remote() {
+        // Issue #13 layout:
+        // #1 (s1, local top-left 27"): 597x336 mm at (0, 0), native (-2560, -720, 2560, 1440)
+        // #2 (s2, local lower-right 27"): 597x336 mm at (597, 168), native (0, 0, 2560, 1440)
+        // #3 (s3, remote 16" laptop in lower-left notch): 344x215 mm at (253, 336)
+        let rt = RuntimeLayout {
+            layout: Layout::new(vec![
+                Screen {
+                    id: "s1".into(),
+                    device_id: "desktop".into(),
+                    x: 0.,
+                    y: 0.,
+                    width: 597.,
+                    height: 336.,
+                },
+                Screen {
+                    id: "s2".into(),
+                    device_id: "desktop".into(),
+                    x: 597.,
+                    y: 168.,
+                    width: 597.,
+                    height: 336.,
+                },
+                Screen {
+                    id: "s3".into(),
+                    device_id: "laptop".into(),
+                    x: 253.,
+                    y: 336.,
+                    width: 344.,
+                    height: 215.,
+                },
+            ])
+            .unwrap(),
+            local_device_id: "desktop".into(),
+            remote_device_id: "laptop".into(),
+            bindings: vec![
+                Binding {
+                    screen_id: "s1".into(),
+                    native_id: "1".into(),
+                    native: NativeRect {
+                        x: -2560.,
+                        y: -720.,
+                        width: 2560.,
+                        height: 1440.,
+                    },
+                },
+                Binding {
+                    screen_id: "s2".into(),
+                    native_id: "2".into(),
+                    native: NativeRect {
+                        x: 0.,
+                        y: 0.,
+                        width: 2560.,
+                        height: 1440.,
+                    },
+                },
+                Binding {
+                    screen_id: "s3".into(),
+                    native_id: "3".into(),
+                    native: NativeRect {
+                        x: 0.,
+                        y: 0.,
+                        width: 2560.,
+                        height: 1600.,
+                    },
+                },
+            ],
+        };
+        rt.validate().unwrap();
+
+        // 1. Moving left from #2's lower-left (y=1100 -> 424.7 mm, adjacent to #3 [336..551])
+        // while Windows 11 "Ease cursor movement" warps OS cursor up into #1's bottom-right (-1, 719):
+        let f = rt
+            .local_segment_with_delta(Point { x: 12., y: 1100. }, Point { x: -1., y: 719. }, -15., 0.)
+            .unwrap()
+            .expect("must cross into remote #3 instead of jumping up into local #1");
+        assert_eq!(f.screen_id, "s3");
+        assert!((f.point.y - (168.0 + 1100.0 / 1440.0 * 336.0)).abs() < 1e-6);
+
+        // 2. Same with Windows pointer acceleration (|current - previous| = 45 > |dx| = 8):
+        let f_accel = rt
+            .local_segment_with_delta(Point { x: 40., y: 1100. }, Point { x: -5., y: 719. }, -8., 0.)
+            .unwrap()
+            .expect("accelerated left move from #2 lower-left must still enter #3");
+        assert_eq!(f_accel.screen_id, "s3");
+
+        // 3. Moving left from #2's upper-left (y=200 -> 214.7 mm, adjacent to #1 [0..336]):
+        // genuinely enters local #1, so local_segment_with_delta leaves OS movement alone.
+        assert!(
+            rt.local_segment_with_delta(Point { x: 12., y: 200. }, Point { x: -3., y: 200. }, -15., 0.)
+                .unwrap()
+                .is_none()
+        );
+
+        // 4. Moving straight down from #1's bottom-right while OS warps sideways onto #2:
+        let f_down = rt
+            .local_segment_with_delta(Point { x: -10., y: 710. }, Point { x: 2., y: 725. }, 0., 15.)
+            .unwrap()
+            .expect("downward move from #1 bottom-right must enter #3");
+        assert_eq!(f_down.screen_id, "s3");
     }
 }
