@@ -3219,16 +3219,68 @@ pub fn run(
                     None
                 };
                 if let Some(ref mut io) = native_io {
-                    // Retry starting capture if we are currently in receive-only service mode (e.g. after unlock)
+                    // Retry starting capture if we are currently in receive-only service mode (e.g. after unlock or display change)
                     if io.capture.is_none()
-                        && io.last_capture_retry.elapsed() >= Duration::from_millis(1200)
+                        && io.last_capture_retry.elapsed() >= Duration::from_millis(250)
                         && local_desktop_accepts_user_capture()
                     {
                         io.last_capture_retry = Instant::now();
-                        let rt = io.source.runtime();
                         let mode = LayoutScaleMode::parse(&config.layout_scale_mode);
                         let remotes = remote_display_map(&active_peers);
                         let remote_scales = remote_scale_map(&active_peers);
+                        let remote_mm = remote_mm_map(&active_peers);
+                        if let Ok((inv, inv_scales, inv_mm)) =
+                            local_inventory_with_metrics(&platform)
+                            && !inv.is_empty()
+                            && (inv != local_displays
+                                || inv_scales != local_display_scales
+                                || inv_mm != local_display_mm)
+                        {
+                            local_displays = inv;
+                            local_display_scales = inv_scales;
+                            local_display_mm = inv_mm;
+                            screen_numbers_dirty = true;
+                            last_status_sig.clear();
+                            broadcast_displays_update(
+                                &mut active_peers,
+                                &local_displays,
+                                &local_display_scales,
+                                &local_display_mm,
+                            );
+                            let _ = io.sink.set_displays(
+                                local_displays
+                                    .iter()
+                                    .map(|d| NativeDisplay {
+                                        id: d.wire_id,
+                                        x: d.x,
+                                        y: d.y,
+                                        width: d.width,
+                                        height: d.height,
+                                    })
+                                    .collect(),
+                            );
+                            if let Ok(rebuilt) = layout_book.rebuild_with_metrics(
+                                &local_device_id,
+                                &local_displays,
+                                &local_display_scales,
+                                &local_display_mm,
+                                &remotes,
+                                &remote_scales,
+                                &remote_mm,
+                                mode,
+                            ) {
+                                layout_book.save(&layout_file);
+                                let _ = io.source.update_runtime(rebuilt);
+                                broadcast_layout_sync(
+                                    &mut active_peers,
+                                    None,
+                                    layout_book.revision(),
+                                    layout_book.active_screens(),
+                                    mode,
+                                );
+                            }
+                        }
+                        let rt = io.source.runtime();
                         let motion_scales = compute_screen_motion_scales(
                             &rt,
                             mode,

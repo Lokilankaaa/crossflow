@@ -291,10 +291,24 @@ impl Capture for WindowsCapture {
         // The native loop stops immediately on the physical emergency chord.
         // Keep the command observable so the owner stops the whole session,
         // rather than interpreting that expected exit as a reconnectable fault.
-        ensure!(
-            !self.stop.load(Ordering::Acquire),
-            "Windows capture has stopped"
-        );
+        if self.stop.load(Ordering::Acquire) {
+            let wait_until = Instant::now() + Duration::from_millis(25);
+            loop {
+                if let Some(message) = self
+                    .failure
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                {
+                    bail!(message);
+                }
+                if Instant::now() >= wait_until {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            bail!("Windows capture has stopped");
+        }
         ensure!(
             self.worker
                 .as_ref()
