@@ -392,7 +392,7 @@ static TAKE_FOREGROUND_ON_REMOTE: AtomicBool = AtomicBool::new(false);
 pub fn set_take_foreground_on_remote(enabled: bool) {
     TAKE_FOREGROUND_ON_REMOTE.store(enabled, Ordering::Release);
 }
-const EVENT_CAPACITY: usize = 256;
+const EVENT_CAPACITY: usize = 1024;
 const STALE_HOOK_MIN_RAW_MOVES: u32 = 24;
 const STALE_HOOK_BURST_AGE: Duration = Duration::from_millis(1500);
 const HOOK_REINSTALL_COOLDOWN: Duration = Duration::from_secs(5);
@@ -416,30 +416,26 @@ impl HookState {
         if self.stop.load(Ordering::Acquire) {
             return;
         }
-        let coalesced = if self.focus.load(Ordering::Acquire) {
-            match (self.events.back_mut(), &event) {
-                (
-                    Some(CaptureEvent::Delta {
-                        dx: prev_dx,
-                        dy: prev_dy,
-                        ..
-                    }),
-                    CaptureEvent::Delta { dx, dy, .. },
-                ) => {
-                    if let Some((next_dx, next_dy)) =
-                        coalesce_raw_delta(*prev_dx, *prev_dy, *dx, *dy)
-                    {
-                        *prev_dx = next_dx;
-                        *prev_dy = next_dy;
-                        true
-                    } else {
-                        false
-                    }
+        let coalesced = match (self.events.back_mut(), &event) {
+            (
+                Some(CaptureEvent::Delta {
+                    dx: prev_dx,
+                    dy: prev_dy,
+                    ..
+                }),
+                CaptureEvent::Delta { dx, dy, .. },
+            ) => {
+                if let Some((next_dx, next_dy)) =
+                    coalesce_raw_delta(*prev_dx, *prev_dy, *dx, *dy)
+                {
+                    *prev_dx = next_dx;
+                    *prev_dy = next_dy;
+                    true
+                } else {
+                    false
                 }
-                _ => false,
             }
-        } else {
-            false
+            _ => false,
         };
         if !coalesced {
             // Capacity is allocated before hooks are installed. Overflow stops the
@@ -1520,14 +1516,27 @@ mod tests {
             captured_at: Instant::now(),
         });
         assert_eq!(state.events.len(), 3);
-        // When focus is local, adjacent raw deltas remain distinct.
+        // Adjacent raw deltas also coalesce while focus is local so high-polling-rate
+        // mice (1000-8000 Hz) can never overflow EVENT_CAPACITY during brief UI/game stalls.
         focus.store(false, Ordering::Release);
-        state.enqueue(CaptureEvent::Delta {
-            dx: 5,
-            dy: 6,
-            captured_at: Instant::now(),
-        });
-        assert_eq!(state.events.len(), 4);
+        for _ in 0..2000 {
+            state.enqueue(CaptureEvent::Delta {
+                dx: 1,
+                dy: -1,
+                captured_at: Instant::now(),
+            });
+        }
+        assert!(!state.failed);
+        assert!(!stop.load(Ordering::Acquire));
+        assert_eq!(state.events.len(), 3);
+        assert!(matches!(
+            state.events.back(),
+            Some(CaptureEvent::Delta {
+                dx: 1998,
+                dy: -1999,
+                ..
+            })
+        ));
     }
     #[test]
     fn stale_mouse_hook_detection_requires_sustained_raw_moves_and_clears_on_callback() {
